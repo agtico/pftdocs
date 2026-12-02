@@ -8,7 +8,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const loadContactsModule = () => {
+const loadContactsModule = (workflow) => {
     const source = fs.readFileSync(
         path.join(__dirname, '../../www/common/postfiat-private-share-contacts.js'),
         'utf8'
@@ -18,6 +18,8 @@ const loadContactsModule = () => {
         define: (deps, factory) => {
             exported = factory();
         },
+        require: (deps, callback) => callback(),
+        window: { PostFiatPrivateShare: workflow },
         console,
     });
     return exported;
@@ -105,4 +107,32 @@ test('rejects contacts without a normalized Nostr public key', () => {
     assert.throws(() => Contacts.normalize({ publicKeyHex: 'nope' }), {
         message: 'INVALID_POSTFIAT_CONTACT_PUBLIC_KEY',
     });
+});
+
+test('saves verified pins with contacts and preserves them during ordinary address-book edits', async () => {
+    const workflow = await import('../../src/postfiat/private-share-workflow.mjs');
+    const { deriveNostrPqKeys } = await import('../../src/postfiat/nostr-identity.mjs');
+    const Contacts = loadContactsModule(workflow);
+    const common = createCommon();
+    const save = contact => new Promise((resolve, reject) => Contacts.upsert(common, contact,
+        (err, value) => err ? reject(err) : resolve(value)));
+    const directory = epoch => workflow.buildOwnNostrInboxDirectory({
+        mnemonic: 'abandon '.repeat(23) + 'art', origin: 'https://docs.example',
+        pqKeys: deriveNostrPqKeys({
+            nostrSigRoot: new Uint8Array(32).fill(11), nostrKemRoot: new Uint8Array(32).fill(epoch), kemEpoch: epoch,
+        }),
+    });
+    const first = await directory(1);
+    await save(first);
+    const later = await directory(5);
+    await save(later);
+    await save({ publicKeyHex: first.publicKeyHex, label: 'Colleague' });
+    const [saved] = await new Promise((resolve, reject) => Contacts.list(common, (e, values) => e ? reject(e) : resolve(values)));
+    assert.equal(saved.label, 'Colleague');
+    assert.equal(saved.pinnedKemEpoch, 5);
+    assert.equal(saved.pinnedPqKeyId, later.pqKeyId);
+    assert.equal(saved.pinnedBundle, later.canonicalPublicKeyBundle);
+    assert.equal(Contacts.toRecipient(saved).pinnedPqKeyId, later.pqKeyId);
+    await assert.rejects(save(first), { code: 'E_PINNED_PQ_KEY_MISMATCH' });
+    await assert.rejects(save({ ...later, relays: ['wss://different.example'] }), { code: 'E_INVALID_NOSTR_DIRECTORY_PQ_PROOF' });
 });

@@ -7,9 +7,11 @@ import test from 'node:test';
 
 import { hexToBytes } from '@noble/hashes/utils.js';
 
+import { PRIVATE_SHARE_ENVELOPE_VERSION } from '../../src/postfiat/live-pad-share.mjs';
+import { publishNostrEventToRelays } from '../../src/postfiat/nostr-relay-client.mjs';
 import { signNostrEvent } from '../../src/postfiat/nostr-private-share.mjs';
 import {
-    buildNostrInboxDirectoryRecord,
+    buildNostrInboxDirectoryRecord, deriveNostrPqKeys,
     deriveNostrIdentityFromMnemonic,
     parseNostrInboxDirectoryRecord,
 } from '../../src/postfiat/nostr-identity.mjs';
@@ -228,6 +230,7 @@ test('accepts pubkey-only private share recipients with configured relay fallbac
     });
 
     const built = await buildLivePadPrivateShare({
+        allowClassicalFallback: true,
         senderMnemonic: SENDER_MNEMONIC,
         recipientDirectory: {
             publicKeyHex: identity.publicKeyHex,
@@ -305,6 +308,7 @@ test('builds an own inbox directory from the current wallet mnemonic', async () 
 test('builds and opens a live-pad private share from PFT wallet mnemonics', async () => {
     const directory = await makeRecipientDirectory();
     const built = await buildLivePadPrivateShare({
+        allowClassicalFallback: true,
         senderMnemonic: SENDER_MNEMONIC,
         recipientDirectory: directory,
         origin: ORIGIN,
@@ -348,6 +352,7 @@ test('builds a private share by resolving a wallet address through directory rel
     const { FakeWebSocket } = createFakeWebSocket({ event: builtDirectory.event });
 
     const built = await buildLivePadPrivateShare({
+        allowClassicalFallback: true,
         senderMnemonic: SENDER_MNEMONIC,
         recipientDirectory: 'rf1Xs7YGJpz1YzU9prwXhSrhz21v2LhtXV',
         directoryRelays: ['wss://directory-relay.example/'],
@@ -414,6 +419,7 @@ test('publishes and fetches live-pad private shares through relay helpers', asyn
     const directory = await makeRecipientDirectory();
     const { FakeWebSocket: PublisherSocket, sockets: publishSockets } = createFakeWebSocket();
     const published = await publishLivePadPrivateShare({
+        allowClassicalFallback: true,
         senderMnemonic: SENDER_MNEMONIC,
         recipientDirectory: directory,
         origin: ORIGIN,
@@ -470,6 +476,7 @@ test('publishes and fetches peer chat messages through relay helpers', async () 
         timeoutMs: 100,
     });
     const liveShare = await buildLivePadPrivateShare({
+        allowClassicalFallback: true,
         senderMnemonic: SENDER_MNEMONIC,
         recipientDirectory: directory,
         origin: ORIGIN,
@@ -503,4 +510,126 @@ test('publishes and fetches peer chat messages through relay helpers', async () 
     assert.equal(inbox.messages[0].payload.text, 'relay delivered chat');
     assert.equal(shares.shares.length, 1);
     assert.equal(shares.failures.length, 0);
+});
+
+const pqKeys = (epoch, root) => deriveNostrPqKeys({
+    nostrSigRoot: new Uint8Array(32).fill(root), nostrKemRoot: new Uint8Array(32).fill(root + epoch),
+    kemEpoch: epoch,
+});
+
+test('relay lookup prefers v2, pins by wallet, catches up and rejects missing, classical and substituted records', async () => {
+    const pinStore = new Map();
+    const relayUrls = ['wss://directory.example'];
+    const publish = (keys) => publishOwnNostrInboxDirectory({
+        mnemonic: RECIPIENT_MNEMONIC, origin: ORIGIN, relayUrls, pqKeys: keys,
+        WebSocketImpl: createFakeWebSocket().FakeWebSocket,
+    });
+    const classical = await publish();
+    const first = await publish(pqKeys(1, 10));
+    const wallet = first.directory.walletAddress;
+    const lookup = (...events) => resolvePrivateShareRecipient(wallet, {
+        relayUrls, pinStore, WebSocketImpl: createFakeWebSocket({ events }).FakeWebSocket,
+        allowClassicalFallback: true,
+    });
+    assert.equal(first.event.kind, 30078);
+    assert.deepEqual(first.event.tags[0], ['d', 'postfiat-nostr-inbox']);
+    assert.ok(first.publishResults[0].accepted);
+    assert.equal((await lookup(classical.event, first.event)).version, 2);
+    assert.equal(pinStore.get(wallet).pinnedPqKeyId, first.directory.pqKeyId);
+    const latest = await publish(pqKeys(5, 10));
+    const stranger = await publish(pqKeys(6, 11));
+    await lookup(latest.event);
+    assert.equal(pinStore.get(wallet).pinnedKemEpoch, 5);
+    await assert.rejects(lookup(stranger.event), { code: 'E_PINNED_PQ_KEY_MISMATCH' });
+    await assert.rejects(lookup(first.event), { code: 'E_PINNED_PQ_KEY_MISMATCH' });
+    await assert.rejects(lookup(classical.event), { code: 'E_PINNED_PQ_KEY_MISSING' });
+    await assert.rejects(lookup(), { code: 'E_PINNED_PQ_KEY_MISSING' });
+    await assert.rejects(resolvePrivateShareRecipient(null, { contact: pinStore.get(wallet), pinStore }), { code: 'E_PINNED_PQ_KEY_MISSING' });
+    assert.equal(pinStore.get(wallet).pinnedPqKeyId, latest.directory.pqKeyId);
+});
+
+test('a never-upgraded contact requires a per-share acknowledgment, and a PQ pin overrides that acknowledgment', async () => {
+    const directory = await makeRecipientDirectory();
+    const pinStore = new Map();
+    const options = {
+        senderMnemonic: SENDER_MNEMONIC, recipientDirectory: directory, origin: ORIGIN,
+        href: '/pad/#/2/pad/view/legacy/', pinStore,
+    };
+    await assert.rejects(buildLivePadPrivateShare(options), { code: 'E_CLASSICAL_FALLBACK_NOT_ALLOWED' });
+    const share = await buildLivePadPrivateShare({ ...options, classicalFallbackAcknowledged: true });
+    assert.ok((await openLivePadPrivateShare({
+        origin: ORIGIN, recipientMnemonic: RECIPIENT_MNEMONIC, giftWrap: share.giftWrap,
+    })).classical);
+    await assert.rejects(buildLivePadPrivateShare({ ...options, allowClassicalFallback: true, profile: 'strict-cnsa2' }),
+        { code: 'E_CLASSICAL_FALLBACK_NOT_ALLOWED' });
+    const upgraded = await buildOwnNostrInboxDirectory({
+        mnemonic: RECIPIENT_MNEMONIC, origin: ORIGIN, pqKeys: pqKeys(1, 10),
+    });
+    await resolvePrivateShareRecipient(upgraded, { pinStore });
+    await assert.rejects(buildLivePadPrivateShare({ ...options, allowClassicalFallback: true }), { code: 'E_PINNED_PQ_KEY_MISSING' });
+});
+
+test('offline first contact pins the wallet-bound sender and atomically accepts one concurrent delivery', async () => {
+    const pinStore = new Map();
+    const recipientPqKeys = pqKeys(2, 30);
+    const senderPqKeys = pqKeys(1, 40);
+    const recipientDirectory = await buildOwnNostrInboxDirectory({
+        mnemonic: RECIPIENT_MNEMONIC, pqKeys: recipientPqKeys, origin: ORIGIN,
+    });
+    const send = {
+        senderMnemonic: SENDER_MNEMONIC, origin: ORIGIN, recipientDirectory,
+        senderPqKeys, pinStore, href: '/pad/#/4h/pad/view/link/',
+    };
+    const first = await buildLivePadPrivateShare(send);
+    const open = (giftWrap) => openLivePadPrivateShare({
+        recipientMnemonic: RECIPIENT_MNEMONIC, recipientPqKeys, origin: ORIGIN, giftWrap, pinStore,
+    });
+    const deliveries = await Promise.allSettled([open(first.giftWrap), open(first.giftWrap)]);
+    assert.equal(deliveries.filter(d => d.status === 'fulfilled').length, 1);
+    assert.equal(deliveries.find(d => d.status === 'rejected').reason.code, 'E_REPLAY');
+    assert.equal(pinStore.get(first.sender.walletAddress).pinnedPqKeyId, senderPqKeys.pqKeyId);
+    const replaced = await buildLivePadPrivateShare({ ...send, senderPqKeys: pqKeys(2, 70) });
+    await assert.rejects(open(replaced.giftWrap), { code: 'E_PINNED_PQ_KEY_MISMATCH' });
+    assert.equal(pinStore.get(first.sender.walletAddress).pinnedPqKeyId, senderPqKeys.pqKeyId);
+});
+
+test('publishes a 40 KB PQ gift wrap and reads a reference-only follow-up through the same inbox', async () => {
+    const senderPqKeys = pqKeys(1, 40);
+    const recipientPqKeys = pqKeys(1, 30);
+    const directory = await buildOwnNostrInboxDirectory({
+        mnemonic: RECIPIENT_MNEMONIC, origin: ORIGIN, pqKeys: recipientPqKeys,
+        fallbackRelays: ['wss://recipient.example'],
+    });
+    const options = {
+        senderMnemonic: SENDER_MNEMONIC, recipientDirectory: directory, senderPqKeys,
+        origin: ORIGIN, href: '/pad/#/4h/pad/view/secret/', title: 'Confidential title',
+        pinStore: new Map(), WebSocketImpl: createFakeWebSocket().FakeWebSocket, wrapperPrivateKeyHex: '3'.repeat(64),
+    };
+    const first = await publishLivePadPrivateShare(options);
+    assert.ok(first.publishResults[0].accepted);
+    // NIP-44 uses padding buckets. Pad an optional signed outer tag to
+    // exercise the precise relay EVENT boundary without modifying ciphertext.
+    const event = { ...first.giftWrap, tags: [...first.giftWrap.tags, ['padding', '']] };
+    const wireBytes = () => Buffer.byteLength(JSON.stringify(['EVENT', event]));
+    event.tags.at(-1)[1] = 'x'.repeat(40 * 1024 - wireBytes());
+    const exactWrap = signNostrEvent(event, options.wrapperPrivateKeyHex);
+    const { FakeWebSocket: Relay, sockets } = createFakeWebSocket();
+    await publishNostrEventToRelays({ event: exactWrap, relayUrls: first.relays, WebSocketImpl: Relay });
+    assert.equal(Buffer.byteLength(sockets[0].sent[0]), 40 * 1024);
+    assert.equal(first.giftWrap.kind, 1059);
+    assert.ok(!JSON.stringify(first.rumor).includes('Confidential title'));
+    assert.ok(!first.rumor.content.includes(options.href));
+    const envelope = JSON.parse(first.rumor.content);
+    assert.equal(envelope.envelopeVersion, PRIVATE_SHARE_ENVELOPE_VERSION);
+    assert.equal(envelope.envelopeContentType, 'application/vnd.postfiat.cryptpad-private-share-envelope+json;version=2');
+    const next = await publishLivePadPrivateShare({ ...options, includeSenderBundle: false });
+    assert.ok(next.rumor.content.length < first.rumor.content.length);
+    const inbox = await fetchAndOpenLivePadPrivateShares({
+        recipientMnemonic: RECIPIENT_MNEMONIC, origin: ORIGIN, recipientPqKeys, relayUrls: first.relays,
+        WebSocketImpl: createFakeWebSocket({ events: [exactWrap, next.giftWrap] }).FakeWebSocket,
+    });
+    assert.deepEqual(inbox.failures, []);
+    assert.equal(inbox.shares.length, 2);
+    assert.equal(inbox.shares[0].payload.href, options.href);
+    assert.equal(inbox.shares[1].envelope.senderKeyId, senderPqKeys.pqKeyId);
 });

@@ -19,9 +19,18 @@ define([], function () {
         });
     };
 
+    var pinFields = ['pinnedPqKeyId', 'pinnedBundle', 'pinnedSuite', 'pinnedKemEpoch',
+        'pinnedSigningKeyFingerprint', 'pinnedAt', 'verifiedHistory'];
+    var copyPin = function (target, source) {
+        if (source && source.pinnedPqKeyId) {
+            pinFields.forEach(function (field) { target[field] = source[field]; });
+        }
+        return target;
+    };
+
     var normalizeContact = Contacts.normalize = function (input) {
         input = input || {};
-        var publicKeyHex = String(input.publicKeyHex || input.pubkey || '').trim().toLowerCase();
+        var publicKeyHex = String(input.nostrPubkey || input.publicKeyHex || input.pubkey || '').trim().toLowerCase();
         if (!publicKeyPattern.test(publicKeyHex)) {
             throw new Error('INVALID_POSTFIAT_CONTACT_PUBLIC_KEY');
         }
@@ -36,7 +45,7 @@ define([], function () {
             updatedAt: new Date().toISOString()
         };
         if (walletAddress) { contact.walletAddress = walletAddress; }
-        return contact;
+        return copyPin(contact, input);
     };
 
     Contacts.toRecipient = function (contact) {
@@ -48,7 +57,7 @@ define([], function () {
         if (normalized.walletAddress) {
             recipient.walletAddress = normalized.walletAddress;
         }
-        return recipient;
+        return copyPin(recipient, normalized);
     };
 
     Contacts.getLabel = function (contact) {
@@ -84,38 +93,56 @@ define([], function () {
         });
     };
 
-    Contacts.upsert = function (common, input, cb) {
+    var upsert = function (common, input, cb, pinDirectory) {
         cb = cb || function () {};
         var raw = input || {};
         var contact;
+        var directory = raw.version === 2 ? raw : null;
         try {
-            contact = normalizeContact(raw);
+            contact = normalizeContact({
+                walletAddress: raw.walletAddress, publicKeyHex: raw.nostrPubkey || raw.publicKeyHex || raw.pubkey,
+                relays: raw.relays, label: raw.label
+            });
         } catch (err) {
             return void cb(err);
         }
         Contacts.list(common, function (err, contacts) {
             if (err) { return void cb(err); }
-            var found = false;
-            contacts = contacts.map(function (existing) {
-                if (existing.id !== contact.id && existing.publicKeyHex !== contact.publicKeyHex) {
-                    return existing;
-                }
-                found = true;
-                return normalizeContact({
-                    walletAddress: raw.walletAddress ? contact.walletAddress : existing.walletAddress,
-                    label: raw.label ? contact.label : existing.label,
-                    publicKeyHex: contact.publicKeyHex,
-                    relays: contact.relays.length ? contact.relays : existing.relays
+            var existing = contacts.find(function (entry) {
+                if (contact.walletAddress && entry.walletAddress) { return entry.walletAddress === contact.walletAddress; }
+                return entry.publicKeyHex === contact.publicKeyHex;
+            });
+            if (existing) {
+                if (!contact.walletAddress) { contact.walletAddress = existing.walletAddress; }
+                if (!raw.label) { contact.label = existing.label; }
+                if (!contact.relays.length) { contact.relays = existing.relays; }
+                contact = copyPin(normalizeContact(contact), existing);
+            }
+            var save = function (pin) {
+                copyPin(contact, pin);
+                if (existing) { contacts[contacts.indexOf(existing)] = contact; }
+                else { contacts.push(contact); }
+                contacts.sort(function (a, b) {
+                    return Contacts.getLabel(a).localeCompare(Contacts.getLabel(b));
                 });
-            });
-            if (!found) { contacts.push(contact); }
-            contacts.sort(function (a, b) {
-                return Contacts.getLabel(a).localeCompare(Contacts.getLabel(b));
-            });
-            common.setAttribute(ATTR_PATH, contacts, function (setErr) {
-                cb(setErr, contact);
-            });
+                common.setAttribute(ATTR_PATH, contacts, function (setErr) {
+                    cb(setErr, contact);
+                });
+            };
+            if (!directory) { return void save(); }
+            if (typeof pinDirectory !== 'function') { return void cb(new Error('E_NOSTR_PQ_KEYS_REQUIRED')); }
+            pinDirectory(directory, existing && existing.pinnedPqKeyId ? existing : undefined).then(save, cb);
         });
+    };
+
+    Contacts.upsert = function (common, input, cb) {
+        if (input && input.version === 2) {
+            require(['/common/postfiat-private-share.bundle.js'], function () {
+                upsert(common, input, cb, window.PostFiatPrivateShare && window.PostFiatPrivateShare.pinNostrInboxDirectory);
+            }, cb);
+            return;
+        }
+        upsert(common, input, cb);
     };
 
     Contacts.find = function (common, id, cb) {

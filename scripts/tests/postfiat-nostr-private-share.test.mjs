@@ -5,6 +5,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { deriveNostrPqKeys } from '../../src/postfiat/nostr-identity.mjs';
+import { createReplayCache } from '../../src/common/pqc-envelope.mjs';
+import { PRIVATE_SHARE_ENVELOPE_VERSION } from '../../src/postfiat/live-pad-share.mjs';
 import { schnorr } from '@noble/curves/secp256k1';
 import { hexToBytes } from '@noble/hashes/utils.js';
 
@@ -86,6 +89,7 @@ test('signs and verifies Nostr events with NIP-01 ids', () => {
 
 test('wraps and unwraps a Post Fiat live-pad share with NIP-59 style layers', () => {
     const wrapped = buildPrivateShareGiftWrap({
+        allowClassicalFallback: true,
         senderPrivateKeyHex: SENDER_PRIVATE_KEY,
         recipientPublicKeyHex: RECIPIENT_PUBLIC_KEY,
         recipientRelay: 'wss://relay.postfiat.example',
@@ -129,6 +133,7 @@ test('wraps and unwraps a Post Fiat live-pad share with NIP-59 style layers', ()
 
 test('rejects tampered private share wraps', () => {
     const wrapped = buildPrivateShareGiftWrap({
+        allowClassicalFallback: true,
         senderPrivateKeyHex: SENDER_PRIVATE_KEY,
         recipientPublicKeyHex: RECIPIENT_PUBLIC_KEY,
         wrapperPrivateKeyHex: WRAPPER_PRIVATE_KEY,
@@ -151,4 +156,40 @@ test('rejects tampered private share wraps', () => {
         }, WRAPPER_PRIVATE_KEY),
         recipientPrivateKeyHex: RECIPIENT_PRIVATE_KEY,
     }), /INVALID_NIP44_MAC/);
+});
+
+test('uses the authenticated message ID and time for replay, expiry, skew and delayed delivery', () => {
+    const keys = seed => deriveNostrPqKeys({
+        nostrSigRoot: new Uint8Array(32).fill(seed), nostrKemRoot: new Uint8Array(32).fill(seed + 2),
+        kemEpoch: 1,
+    });
+    const senderPqKeys = keys(10);
+    const recipientPqKeys = keys(20);
+    const transport = { senderPrivateKeyHex: SENDER_PRIVATE_KEY, recipientPublicKeyHex: RECIPIENT_PUBLIC_KEY };
+    const nowMs = Date.parse('2026-11-20T00:00:00Z');
+    const encode = (offset, includeSenderBundle = true) => buildPrivateShareGiftWrap({
+        ...transport, senderPqKeys, recipientBundle: recipientPqKeys.bundle,
+        sentAt: new Date(nowMs + offset).toISOString(), includeSenderBundle,
+        payload: { href: '/pad/#/4h/pad/edit/secretKey/' },
+    });
+    const replayStore = createReplayCache();
+    const open = (wrapped, extra) => unwrapPrivateShareGiftWrap({
+        giftWrap: wrapped.giftWrap, recipientPrivateKeyHex: RECIPIENT_PRIVATE_KEY,
+        recipientPqKeys, replayStore, nowMs, ...extra,
+    });
+    const day = 86400000;
+    assert.equal(PRIVATE_SHARE_ENVELOPE_VERSION, 2);
+    const delayed = encode(-7 * day - 1);
+    assert.equal(open(delayed).delayed, true);
+    const rewrapped = buildPrivateShareGiftWrap({ ...transport, envelope: JSON.parse(delayed.rumor.content) });
+    assert.notEqual(rewrapped.giftWrap.id, delayed.giftWrap.id);
+    assert.throws(() => open(rewrapped), { code: 'E_REPLAY' });
+    assert.equal(open(encode(-365 * day)).delayed, true);
+    assert.throws(() => open(encode(-365 * day - 1)), { code: 'E_MESSAGE_EXPIRED' });
+    assert.equal(open(encode(15 * 60000)).delayed, false);
+    assert.throws(() => open(encode(15 * 60000 + 1)), { code: 'E_CLOCK_SKEW' });
+    const known = encode(-7 * day, false);
+    assert.throws(() => open(known), { code: 'E_DECRYPT_FAILED' });
+    assert.throws(() => open(delayed, { pinnedSenderBundle: recipientPqKeys.bundle }), { code: 'E_DECRYPT_FAILED' });
+    assert.equal(open(known, { pinnedSenderBundle: senderPqKeys.bundle }).delayed, false);
 });

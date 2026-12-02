@@ -7,7 +7,7 @@ import test from 'node:test';
 
 import {
     LIVE_PAD_SHARE_CONTENT_TYPE,
-    PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE,
+    CLASSICAL_PRIVATE_SHARE_CONTENT_TYPE,
     buildLivePadSharePayload,
     buildPftlContentEnvelope,
     buildPrivateShareEnvelope,
@@ -65,11 +65,12 @@ test('round-trips a Nostr private share envelope for live pads', () => {
         mode: 'edit',
         createdAt: '2026-04-30T00:00:00.000Z',
     }, {
+        allowClassicalFallback: true,
         createdAt: '2026-04-30T00:01:00.000Z',
     });
 
     assert.equal(envelope.envelopeVersion, 1);
-    assert.equal(envelope.envelopeContentType, PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE);
+    assert.equal(envelope.envelopeContentType, CLASSICAL_PRIVATE_SHARE_CONTENT_TYPE);
     assert.equal(envelope.transport, 'nostr');
     assert.equal(envelope.contentType, LIVE_PAD_SHARE_CONTENT_TYPE);
     assert.equal(envelope.createdAt, '2026-04-30T00:01:00.000Z');
@@ -114,7 +115,7 @@ test('rejects malformed live pad share payloads', () => {
     }), /INVALID_PRIVATE_SHARE_TRANSPORT/);
     assert.throws(() => parsePrivateShareEnvelope({
         envelopeVersion: 1,
-        envelopeContentType: PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE,
+        envelopeContentType: CLASSICAL_PRIVATE_SHARE_CONTENT_TYPE,
         transport: 'nostr',
         contentType: 'application/json',
         plaintext: '{}',
