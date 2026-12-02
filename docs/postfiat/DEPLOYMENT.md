@@ -139,3 +139,26 @@ CDP_PORT=9349 DOC_TYPE=pad node scripts/pfdocs-tasknode-chat-visual-smoke.mjs
 ```
 
 The browser checks require a fresh Chrome profile with remote debugging enabled. They create a private encrypted test document on the PFDocs service, overlay the local bridge/stylesheet sources in that browser, and simulate assistant responses. They do not deploy the sources or test live model inference. `SCREENSHOT_DIR` sets the evidence directory. Deploy the PFDocs main app alongside Task Node's folder migration and frontend changes; the sandbox proxies the main app's static source.
+
+## Post-Quantum Edge TLS & Runtime Preflight
+
+**Server runtime.** Use Node.js 24.7.0 or later. With nvm, run `nvm install 24` and `nvm use 24`. For systemd, use the absolute binary path from `nvm which 24` in both `ExecStartPre` (preflight) and `ExecStart` (server). Run these from the repository root with the service environment and installed lockfile dependencies.
+
+```sh
+node scripts/postfiat-pqc-preflight.mjs --check-fallback
+node scripts/postfiat-pqc-preflight.mjs --require-native --json
+node --test scripts/tests/postfiat-pqc-preflight.test.mjs
+npm run test:postfiat
+```
+
+The default and `--check-fallback` modes exit 0 after reporting the usable provider or `unavailable`. Use `--require-native` as the server startup gate. It exits 1 if the runtime misses the version floor, the ML-KEM-1024 round trip fails, or ML-DSA-87 fails to bind the signing context. The OpenSSL CLI and its TLS group inventory are reported separately from Node’s linked library. A JSON `null` inventory means the listing was unavailable.
+
+In a loopback startup check, Node 24.7.0 served `/api/config` and passed all 155 existing Post Fiat tests. It generated both PQ key types, but verification accepted a different context, so the diagnostic selected the pinned `@noble/post-quantum` fallback. Passing the same `seed` option twice to `generateKeyPairSync` on 24.7.0 produced different public keys for both algorithms. Node 24.8.0 passed the context check and native gate. Browser seeded key generation and the §6 known-answer tests remain separate §7.1 gates. [Node 24.7 key generation](https://nodejs.org/download/release/v24.7.0/docs/api/crypto.html#cryptogeneratekeypairsynctype-options) · [Node 24.8 signing history](https://nodejs.org/download/release/v24.8.0/docs/api/crypto.html#cryptosignalgorithm-data-key-callback)
+
+**TLS edge.** Set the main and sandbox template hostnames to the instance’s distinct `httpUnsafeOrigin` and `httpSafeOrigin` HTTPS hosts. Both forward to `httpPort` (3000), with `/cryptpad_websocket` forwarded to `websocketPort` (3003). Point the relay hostname at your self-hosted relay (example port 7000) and use its `wss://` URL in the Nostr configuration. Keep the upstreams private and `logIP: false`.
+
+- **Nginx** enforces the full §7.2 public transition policy. Supply the SAN certificate and key, check `nginx -V` for the linked OpenSSL build, and run `nginx -t -c /absolute/path/to/pqc-tls-nginx.conf` before reload. For a private `strict-cnsa2` listener, use the commented replacement profile on a dedicated edge. [Nginx template](../../ops/pqc-tls-nginx.conf)
+- **Caddy** automates HTTPS and offers `X25519MLKEM768` and `X25519` on TLS 1.3. Stock Caddy uses Go’s TLS 1.3 cipher selection. Use Nginx when the exact ciphersuite allowlist, both 1024 groups, or group counts are required. Validate with `caddy validate --adapter caddyfile --config ops/pqc-tls-caddy.Caddyfile`. [Caddy template](../../ops/pqc-tls-caddy.Caddyfile) · [Caddy TLS options](https://caddyserver.com/docs/caddyfile/directives/tls) · [Go TLS configuration](https://pkg.go.dev/crypto/tls#Config)
+- **Validation and telemetry.** From an OpenSSL 3.5+ client, run `openssl s_client -brief -tls1_3 -groups X25519MLKEM768 -connect docs.example.com:443 -servername docs.example.com -verify_hostname docs.example.com -verify_return_error </dev/null`. Repeat for each public hostname. Nginx records one group label per connection completing its first request. Rotate and reopen the log, then run `sort /var/log/nginx/pqc-groups.log.1 | uniq -c` and retain the counts. Investigate `unknown` labels before using the §7.2 Phase 4 threshold of less than 0.1% bare X25519. [Nginx negotiated group variable](https://nginx.org/en/docs/http/ngx_http_ssl_module.html#var_ssl_curve)
+
+**§9 provenance.** NIST lists OpenSSL FIPS Provider 3.5.9 under certificate #5586 with specific tested configurations. A successful preflight establishes algorithm availability only. NSA’s December 2, 2026 release confirms publication of *Immediate Actions to Push Toward Post-Quantum*. The linked advisory PDF returned HTTP 403 during verification, leaving its document number and timeline unconfirmed here. [NIST certificate #5586](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5586) · [NSA release and advisory link](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/)

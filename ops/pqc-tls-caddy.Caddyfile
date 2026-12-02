@@ -1,0 +1,44 @@
+# Standalone public edge. Set DNS for these names and allow ACME validation.
+# Caddy uses Go crypto/tls. This build must recognize x25519mlkem768.
+# Go selects TLS 1.3 cipher suites. Use the OpenSSL/Nginx template for the
+# complete four-group policy, strict-cnsa2 or negotiated-group counts.
+{
+	log default {
+		# Proxy errors can include the request and its remote address.
+		exclude http.log.error
+	}
+}
+
+(public_tls) {
+	tls {
+		protocols tls1.3 tls1.3
+		curves x25519mlkem768 x25519
+	}
+	header Strict-Transport-Security "max-age=31536000"
+	# Access logs are disabled by default. Keep CryptPad logIP: false.
+}
+
+(private_proxy) {
+	header_up -Forwarded
+	header_up -X-Forwarded-For
+	header_up -X-Real-IP
+}
+
+# httpUnsafeOrigin and httpSafeOrigin. reverse_proxy handles WebSocket upgrades.
+docs.example.com, sandbox.docs.example.com {
+	import public_tls
+	@websocket path /cryptpad_websocket*
+	reverse_proxy @websocket 127.0.0.1:3003 {
+		import private_proxy
+	}
+	reverse_proxy 127.0.0.1:3000 {
+		import private_proxy
+	}
+}
+
+relay.example.com {
+	import public_tls
+	reverse_proxy 127.0.0.1:7000 {
+		import private_proxy
+	}
+}
