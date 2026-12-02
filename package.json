@@ -12,6 +12,7 @@
     "@noble/ciphers": "^2.2.0",
     "@noble/curves": "^1.9.7",
     "@noble/hashes": "^2.2.0",
+    "@noble/post-quantum": "0.7.1",
     "@node-saml/node-saml": "^5.1.0",
     "@scure/bip39": "^2.2.0",
     "alertify.js": "1.0.11",
