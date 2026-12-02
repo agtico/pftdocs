@@ -12,6 +12,121 @@ var factory = function (Util, Crypto, Keys, Nacl) {
     Hash.encodeBase64 = Util.encodeBase64;
     Hash.decodeBase64 = Util.decodeBase64;
 
+    // -----------------------------------------------------------------------
+    // Post-Quantum Cryptography (/4h/ hybrid & /4s/ strict) Helpers (§4.2.1)
+    // -----------------------------------------------------------------------
+    var _pqcRuntime = null;
+
+    var resolvePqcRuntime = function () {
+        if (_pqcRuntime) { return _pqcRuntime; }
+        if (Crypto && typeof Crypto.getPqcRuntime === 'function') {
+            var fromCrypto = Crypto.getPqcRuntime();
+            if (fromCrypto) { return fromCrypto; }
+        }
+        if (typeof globalThis !== 'undefined' && globalThis.PostFiatPqc) {
+            return globalThis.PostFiatPqc;
+        }
+        if (window && window.PostFiatPqc) {
+            return window.PostFiatPqc;
+        }
+        if (typeof require === 'function') {
+            try {
+                _pqcRuntime = require('./pqc-pad-crypto.mjs');
+                return _pqcRuntime;
+            } catch (_) {
+                // Browser AMD/RequireJS runtime without Node ESM loader
+            }
+        }
+        return null;
+    };
+
+    var requirePqcRuntime = function () {
+        var rt = resolvePqcRuntime();
+        if (!rt) {
+            var err = new Error('PQC runtime is not initialized; load PostFiatPqc or call Hash.setPqcRuntime()');
+            err.code = 'E_PQC_RUNTIME_UNAVAILABLE';
+            throw err;
+        }
+        return rt;
+    };
+
+    Hash.setPqcRuntime = function (runtime) {
+        _pqcRuntime = runtime || null;
+        if (Crypto && typeof Crypto.setPqcRuntime === 'function') {
+            Crypto.setPqcRuntime(runtime);
+        }
+        return Hash;
+    };
+
+    Hash.getPqcRuntime = function () {
+        return resolvePqcRuntime();
+    };
+
+    var isPqcVersion = Hash.isPqcVersion = function (version) {
+        return version === '4h' || version === '4s';
+    };
+
+    var pqcVersionToSuite = Hash.pqcVersionToSuite = function (version) {
+        if (version === '4h' || version === 0x01) { return 0x01; }
+        if (version === '4s' || version === 0x02) { return 0x02; }
+        return undefined;
+    };
+
+    var suiteToPqcVersion = Hash.suiteToPqcVersion = function (suite) {
+        if (suite === 0x01 || suite === '4h') { return '4h'; }
+        if (suite === 0x02 || suite === '4s') { return '4s'; }
+        return undefined;
+    };
+
+    var resolvePqcVersion = function (secret) {
+        if (!secret) { return undefined; }
+        if (isPqcVersion(secret.version)) { return secret.version; }
+        if (secret.suite === 0x01 || secret.suite === 0x02) {
+            return suiteToPqcVersion(secret.suite);
+        }
+        return undefined;
+    };
+
+    var isBase64Url43 = Hash.isBase64Url43 = function (str) {
+        return typeof str === 'string' && /^[A-Za-z0-9_-]{43}$/.test(str);
+    };
+
+    var derivePqcEditCryptor = function (keyStr, password, suite, docType) {
+        if (Crypto && typeof Crypto.createEditCryptor4 === 'function') {
+            return Crypto.createEditCryptor4(keyStr, void 0, password, suite, docType);
+        }
+        return requirePqcRuntime().deriveDocumentEditKeys({
+            urlSuite: suite,
+            editKeyStr: keyStr,
+            password: password,
+            docType: docType || 'pad',
+        });
+    };
+
+    var derivePqcViewCryptor = function (viewKeyStr, vkCommit, password, suite, docType) {
+        if (Crypto && typeof Crypto.createViewCryptor4 === 'function') {
+            return Crypto.createViewCryptor4(viewKeyStr, vkCommit, password, suite, docType);
+        }
+        return requirePqcRuntime().deriveDocumentViewKeys({
+            urlSuite: suite,
+            viewKeyStr: viewKeyStr,
+            vkCommit: vkCommit,
+            password: password,
+            docType: docType || 'pad',
+        });
+    };
+
+    var derivePqcFileCryptor = function (fileKeyStr, password, suite) {
+        if (Crypto && typeof Crypto.createFileCryptor4 === 'function') {
+            return Crypto.createFileCryptor4(fileKeyStr, password, suite);
+        }
+        return requirePqcRuntime().deriveFileKeys({
+            urlSuite: suite,
+            fileKeyStr: fileKeyStr,
+            password: password,
+        });
+    };
+
     // This implementation must match that on the server
     // it's used for a checksum
     Hash.hashChannelList = function (list) {
@@ -61,6 +176,12 @@ var factory = function (Util, Crypto, Keys, Nacl) {
             var pass = secret.password ? 'p/' : '';
             return '/2/' + secret.type + '/edit/' + Crypto.b64RemoveSlashes(data.editKeyStr) + '/' + pass;
         }
+        var pqcVer = resolvePqcVersion(secret);
+        if (pqcVer) {
+            if (!data || !data.editKeyStr) { return; }
+            var pass4 = secret.password ? 'p/' : '';
+            return '/' + pqcVer + '/' + secret.type + '/edit/' + data.editKeyStr + '/' + pass4;
+        }
     };
     var getViewHashFromKeys = Hash.getViewHashFromKeys = function (secret) {
         var version = secret.version;
@@ -75,6 +196,13 @@ var factory = function (Util, Crypto, Keys, Nacl) {
             if (!data.viewKeyStr) { return; }
             var pass = secret.password ? 'p/' : '';
             return '/2/' + secret.type + '/view/' + Crypto.b64RemoveSlashes(data.viewKeyStr) + '/' + pass;
+        }
+        var pqcVer = resolvePqcVersion(secret);
+        if (pqcVer) {
+            var vkCommit = (data && data.vkCommit) || secret.vkCommit;
+            if (!data || !data.viewKeyStr || !vkCommit) { return; }
+            var pass4 = secret.password ? 'p/' : '';
+            return '/' + pqcVer + '/' + secret.type + '/view/' + data.viewKeyStr + '/' + vkCommit + '/' + pass4;
         }
     };
 
@@ -106,6 +234,12 @@ var factory = function (Util, Crypto, Keys, Nacl) {
             if (!data.fileKeyStr) { return; }
             var pass = secret.password ? 'p/' : '';
             return '/2/' + secret.type + '/' + Crypto.b64RemoveSlashes(data.fileKeyStr) + '/' + pass;
+        }
+        var pqcVer = resolvePqcVersion(secret);
+        if (pqcVer) {
+            if (!data || !data.fileKeyStr) { return; }
+            var pass4 = secret.password ? 'p/' : '';
+            return '/' + pqcVer + '/' + (secret.type || 'file') + '/' + data.fileKeyStr + '/' + pass4;
         }
     };
 
@@ -152,7 +286,36 @@ var factory = function (Util, Crypto, Keys, Nacl) {
         return pub === Hash.encodeBase64(pair.publicKey);
     };
 
-    Hash.createRandomHash = function (type, password) {
+    Hash.createRandomPqcHash = function (type, password, versionOrSuite) {
+        var version = suiteToPqcVersion(versionOrSuite || '4h');
+        if (!version) {
+            throw new RangeError('Unsupported PQC URL version/suite: ' + versionOrSuite);
+        }
+        var suite = pqcVersionToSuite(version);
+        if (type === 'file' || type === 'media') {
+            var fileCryptor = derivePqcFileCryptor(void 0, password, suite);
+            return getFileHashFromKeys({
+                password: Boolean(password),
+                version: version,
+                suite: suite,
+                type: type,
+                keys: fileCryptor
+            });
+        }
+        var editCryptor = derivePqcEditCryptor(void 0, password, suite, type);
+        return getEditHashFromKeys({
+            password: Boolean(password),
+            version: version,
+            suite: suite,
+            type: type,
+            keys: editCryptor
+        });
+    };
+
+    Hash.createRandomHash = function (type, password, opts) {
+        if (opts && (isPqcVersion(opts.version) || opts.suite === 0x01 || opts.suite === 0x02)) {
+            return Hash.createRandomPqcHash(type, password, opts.version || opts.suite);
+        }
         var cryptor;
         if (type === 'file') {
             cryptor = Crypto.createFileCryptor2(void 0, password);
@@ -363,6 +526,43 @@ Version 4: Data URL when not a realtime link yet (new pad or "static" app)
 
                 return parsed;
             }
+            if (hashArr[1] && isPqcVersion(hashArr[1])) { // Version 4h (hybrid) / 4s (strict)
+                parsed.version = hashArr[1];
+                parsed.suite = pqcVersionToSuite(hashArr[1]);
+                parsed.app = hashArr[2];
+                parsed.mode = hashArr[3];
+                parsed.key = hashArr[4];
+
+                if (parsed.mode === 'view') {
+                    parsed.vkCommit = hashArr[5];
+                    options = hashArr.slice(6);
+                    parsed.getHash = function (opts) {
+                        opts = opts || {};
+                        var h = hashArr.slice(0, 6).join('/') + '/';
+                        var owner = typeof(opts.ownerKey) !== "undefined" ? opts.ownerKey : parsed.ownerKey;
+                        if (owner) { h += owner + '/'; }
+                        if (parsed.password || opts.password) { h += 'p/'; }
+                        if (opts.embed) { h += 'embed/'; }
+                        if (opts.present) { h += 'present/'; }
+                        var versionHash = typeof(opts.versionHash) !== "undefined" ? opts.versionHash : parsed.versionHash;
+                        if (versionHash) {
+                            h += 'hash=' + Crypto.b64RemoveSlashes(versionHash) + '/';
+                        }
+                        var auditorKey = typeof(opts.auditorKey) !== "undefined" ? opts.auditorKey : parsed.auditorKey;
+                        if (auditorKey) {
+                            h += 'auditor=' + Crypto.b64RemoveSlashes(auditorKey) + '/';
+                        }
+                        if (opts.newPadOpts) { h += 'newpad=' + opts.newPadOpts + '/'; }
+                        if (opts.loginOpts) { h += 'login=' + opts.loginOpts + '/'; }
+                        return h;
+                    };
+                } else {
+                    options = hashArr.slice(5);
+                }
+                addOptions();
+
+                return parsed;
+            }
             return parsed;
         }
         parsed.getHash = function () { return hashArr.join('/'); };
@@ -416,6 +616,18 @@ Version 4: Data URL when not a realtime link yet (new pad or "static" app)
                 parsed.version = 3;
                 parsed.app = hashArr[2];
                 parsed.channel = hashArr[3];
+
+                options = hashArr.slice(4);
+                addOptions();
+
+                return parsed;
+            }
+
+            if (hashArr[1] && isPqcVersion(hashArr[1])) { // Version 4h (hybrid) / 4s (strict)
+                parsed.version = hashArr[1];
+                parsed.suite = pqcVersionToSuite(hashArr[1]);
+                parsed.app = hashArr[2];
+                parsed.key = hashArr[3];
 
                 options = hashArr.slice(4);
                 addOptions();
@@ -621,6 +833,49 @@ Version 4: Data URL when not a realtime link yet (new pad or "static" app)
                 } else if (parsed.type === "user") {
                     throw new Error("User hashes can't be opened (yet)");
                 }
+            } else if (isPqcVersion(parsed.version)) {
+                secret.version = parsed.version;
+                secret.suite = parsed.suite;
+                secret.type = type;
+                secret.password = password;
+                if (parsed.type === "pad") {
+                    if (parsed.mode === 'edit') {
+                        if (!isBase64Url43(parsed.key)) {
+                            throw new Error("The PQC edit key is invalid");
+                        }
+                        secret.keys = derivePqcEditCryptor(parsed.key, password, parsed.suite, type);
+                        secret.channel = secret.keys.chanIdHex;
+                        secret.key = secret.keys.editKeyStr;
+                        secret.vkCommit = secret.keys.vkCommit;
+                        if (secret.channel.length !== 32 || secret.key.length !== 43) {
+                            throw new Error("The channel key and/or the encryption key is invalid");
+                        }
+                    } else if (parsed.mode === 'view') {
+                        if (!isBase64Url43(parsed.key) || !isBase64Url43(parsed.vkCommit)) {
+                            throw new Error("The PQC view key and/or vkCommit is invalid");
+                        }
+                        secret.keys = derivePqcViewCryptor(parsed.key, parsed.vkCommit, password, parsed.suite, type);
+                        secret.channel = secret.keys.chanIdHex;
+                        secret.vkCommit = parsed.vkCommit;
+                        if (secret.channel.length !== 32) {
+                            throw new Error("The channel key is invalid");
+                        }
+                    } else {
+                        throw new Error("Unsupported PQC pad mode: " + parsed.mode);
+                    }
+                } else if (parsed.type === "file") {
+                    if (!isBase64Url43(parsed.key)) {
+                        throw new Error("The PQC file key is invalid");
+                    }
+                    secret.keys = derivePqcFileCryptor(parsed.key, password, parsed.suite);
+                    secret.channel = secret.keys.chanIdHex;
+                    secret.key = secret.keys.fileKeyStr;
+                    if (secret.channel.length !== 48 || secret.key.length !== 43) {
+                        throw new Error("The channel key and/or the encryption key is invalid");
+                    }
+                } else if (parsed.type === "user") {
+                    throw new Error("User hashes can't be opened (yet)");
+                }
             }
         }
         return secret;
@@ -711,8 +966,16 @@ Version 4: Data URL when not a realtime link yet (new pad or "static" app)
             if (typeof(parsed.hashData.version) === "undefined") { return; }
             // pads and files should have a base64 (or hex) key
             if (parsed.hashData.type === 'pad' || parsed.hashData.type === 'file') {
-                if (!parsed.hashData.key && !parsed.hashData.channel) { return; }
-                if (parsed.hashData.key && !/^[a-zA-Z0-9+-/=]+$/.test(parsed.hashData.key)) { return; }
+                if (isPqcVersion(parsed.hashData.version)) {
+                    if (!isBase64Url43(parsed.hashData.key)) { return; }
+                    if (parsed.hashData.type === 'pad') {
+                        if (parsed.hashData.mode !== 'edit' && parsed.hashData.mode !== 'view') { return; }
+                        if (parsed.hashData.mode === 'view' && !isBase64Url43(parsed.hashData.vkCommit)) { return; }
+                    }
+                } else {
+                    if (!parsed.hashData.key && !parsed.hashData.channel) { return; }
+                    if (parsed.hashData.key && !/^[a-zA-Z0-9+-/=]+$/.test(parsed.hashData.key)) { return; }
+                }
             }
         }
         return parsed;
