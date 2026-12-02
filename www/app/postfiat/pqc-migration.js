@@ -323,8 +323,11 @@
             var item = forbiddenSecrets[i];
             if (!item) { continue; }
             if (item instanceof Uint8Array) {
+                var b64 = bytesToBase64(item);
                 pushToken(bytesToHex(item));
-                pushToken(bytesToBase64(item));
+                pushToken(b64);
+                pushToken(b64.replace(/=+$/, ''));
+                pushToken(b64.replace(/\+/g, '-').replace(/\//g, '_'));
                 pushToken(bytesToBase64Url(item));
             } else if (typeof item === 'string') {
                 pushToken(item);
