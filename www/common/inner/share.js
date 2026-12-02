@@ -18,14 +18,80 @@ define([
     '/customize/pages.js',
     '/common/common-icons.js',
     '/common/postfiat-private-share-contacts.js',
+    '/app/postfiat/pqc-migration.js',
     '/common/postfiat-wallet-core.bundle.js',
     '/common/postfiat-private-share.bundle.js',
 
     '/components/file-saver/FileSaver.min.js',
     '/lib/qrcode.min.js',
 ], function ($, ApiConfig, Util, Hash, UI, UIElements, Feedback, Modal, h, Clipboard,
-             Messages, nThen, Pages, Icons, PostFiatContacts) {
+             Messages, nThen, Pages, Icons, PostFiatContacts, PqcMigration) {
     var Share = {};
+
+    var resolveShareProvenance = function (href, opts) {
+        opts = opts || {};
+        if (!PqcMigration || typeof PqcMigration.inferEpochProvenance !== 'function') {
+            return {
+                state: 'unknown',
+                label: 'Unverified provenance',
+                tone: 'neutral',
+                shortText: 'Unverified',
+                tooltip: '',
+                disclaimer: '',
+                requiresUpgrade: false
+            };
+        }
+        var state = PqcMigration.inferEpochProvenance({
+            href: href || '',
+            hasPassword: Boolean(opts.hasPassword),
+            epochProvenance: opts.epochProvenance
+        });
+        return PqcMigration.getEpochProvenanceBadge(state);
+    };
+
+    var renderPqcProvenanceBanner = function (href, opts) {
+        var badge = resolveShareProvenance(href, opts);
+        var noticeText = badge.disclaimer;
+        if (!noticeText && PqcMigration && (badge.state === 'local-only' || badge.state === 'shared-pq')) {
+            noticeText = PqcMigration.SHARED_PQ_UI_NOTICE +
+                '. Recipients with decryption access could independently copy or forward content outside post-quantum channels.';
+        }
+        var children = [
+            h('div.cp-pqc-provenance-row', [
+                h('span.cp-pqc-provenance-badge.cp-pqc-tone-' + badge.tone, {
+                    title: badge.tooltip,
+                    'data-provenance': badge.state
+                }, badge.label)
+            ])
+        ];
+        if (noticeText) {
+            children.push(h('div.cp-pqc-provenance-disclaimer', noticeText));
+        }
+        return h('div.alert.alert-info.cp-pqc-provenance-banner', {
+            'data-provenance-state': badge.state
+        }, children);
+    };
+
+    var renderClassicalShareWarning = function (href, opts) {
+        if (!PqcMigration || typeof PqcMigration.getClassicalShareWarning !== 'function') {
+            return null;
+        }
+        var warning = PqcMigration.getClassicalShareWarning({
+            href: href || '',
+            hasPassword: Boolean(opts && opts.hasPassword),
+            epochProvenance: opts && opts.epochProvenance
+        });
+        if (!warning || !warning.isPqcUrl) {
+            return null;
+        }
+        return h('div.alert.alert-warning.cp-pqc-classical-share-warning', {
+            role: 'alert',
+            'data-url-version': warning.urlVersion || ''
+        }, [
+            h('strong', warning.title + ': '),
+            h('span', warning.message)
+        ]);
+    };
 
     var embeddableApps = [
         'code',
@@ -342,6 +408,11 @@ define([
 
         var contactsContent = h('div.cp-share-modal');
         var $contactsContent = $(contactsContent);
+        var contactsShareHref = opts.getLinkValue ? opts.getLinkValue() : (opts.href || '');
+        var contactsClassicalWarning = renderClassicalShareWarning(contactsShareHref, opts);
+        if (contactsClassicalWarning) {
+            $contactsContent.append(contactsClassicalWarning);
+        }
         $contactsContent.append(friendsList);
 
         // Show alert if the pad is password protected
@@ -639,7 +710,10 @@ define([
             resultOutput
         ]);
         var status = h('div.cp-share-pft-status', { role: 'status' });
+        var pftShareHref = opts.href || (opts.getLinkValue ? opts.getLinkValue() : '');
+        var pftProvenanceBanner = renderPqcProvenanceBanner(pftShareHref, opts);
         var content = h('div.cp-share-modal.cp-share-pft', [
+            pftProvenanceBanner,
             walletSummary,
             walletUnlock,
             h('div.cp-spacer'),
@@ -843,6 +917,8 @@ define([
                                 message = 'Recipient sharing inbox is invalid. Ask them to publish it again.';
                             } else if (message === 'POSTFIAT_RECIPIENT_DIRECTORY_NOT_FOUND') {
                                 message = 'Recipient wallet has not published a sharing inbox yet.';
+                            } else if (message === 'E_PINNED_PQ_KEY_MISSING' || (err && err.code === 'E_PINNED_PQ_KEY_MISSING')) {
+                                message = 'Pinned recipient PQ key is missing or downgraded on relays. Refusing silent classical fallback.';
                             }
                             setStatus(message, true);
                             UI.warn('Unable to publish Post Fiat share.');
@@ -876,6 +952,11 @@ define([
 
         linkContent.push(h('div.cp-spacer'));
         linkContent.push(UI.dialog.selectableArea('', { id: 'cp-share-link-preview', tabindex: 0, rows:3}));
+
+        var classicalLinkWarning = renderClassicalShareWarning(opts.getLinkValue ? opts.getLinkValue() : (opts.href || ''), opts);
+        if (classicalLinkWarning) {
+            linkContent.push(classicalLinkWarning);
+        }
 
         // Show alert if the pad is password protected
         if (opts.hasPassword) {
@@ -1039,6 +1120,10 @@ define([
             h('p', Messages.viewEmbedTag),
             UI.dialog.selectableArea(opts.getEmbedValue(), { id: 'cp-embed-link-preview', tabindex: 0, rows: 3})
         ];
+        var embedClassicalWarning = renderClassicalShareWarning(opts.getLinkValue ? opts.getLinkValue() : (opts.href || ''), opts);
+        if (embedClassicalWarning) {
+            embedContent.push(embedClassicalWarning);
+        }
 
         // Show alert if the pad is password protected
         if (opts.hasPassword) {
@@ -1316,6 +1401,7 @@ define([
         var pathname = opts.pathname;
         var hash = hashes.editHash || hashes.viewHash;
         var href = pathname + '#' + hash;
+        opts.href = href;
         var parsedHref = Hash.parsePadUrl(href);
         opts.hasPassword = parsedHref.hashData.password;
 
@@ -1388,6 +1474,12 @@ define([
             // Prepend the "rights" radio selection
             $modal.find('.alertify-tabs-titles').after($rights);
 
+            // Display epochProvenance status badge & onward-sharing disclaimer in the Share dialog
+            var modalProvenanceBanner = renderPqcProvenanceBanner(href, opts);
+            if (modalProvenanceBanner) {
+                $modal.find('.alertify-tabs-titles').before(modalProvenanceBanner);
+            }
+
             // Add the versionHash warning if needed
             if (opts.versionHash) {
                 $rights.after(h('div.alert.alert-warning', [
@@ -1409,6 +1501,11 @@ define([
 
         var contactsContent = h('div.cp-share-modal');
         var $contactsContent = $(contactsContent);
+        var contactsShareHref = opts.getLinkValue ? opts.getLinkValue() : (opts.href || '');
+        var contactsClassicalWarning = renderClassicalShareWarning(contactsShareHref, opts);
+        if (contactsClassicalWarning) {
+            $contactsContent.append(contactsClassicalWarning);
+        }
         $contactsContent.append(friendsList);
 
         // Show alert if the pad is password protected
@@ -1436,6 +1533,10 @@ define([
                 id: 'cp-share-link-preview', tabindex: 0, rows:2
             })
         ];
+        var fileLinkClassicalWarning = renderClassicalShareWarning(opts.getLinkValue(), opts);
+        if (fileLinkClassicalWarning) {
+            linkContent.push(fileLinkClassicalWarning);
+        }
 
         // Show alert if the pad is password protected
         if (opts.hasPassword) {
@@ -1579,6 +1680,9 @@ define([
 
         Modal.getModal(common, opts, tabs, cb);
     };
+
+    Share.renderPqcProvenanceBanner = renderPqcProvenanceBanner;
+    Share.renderClassicalShareWarning = renderClassicalShareWarning;
 
     return Share;
 });
