@@ -1,9 +1,9 @@
 {
   "/common/postfiat-pqc.bundle.js": {
-    "brBytes": 39927,
-    "gzBytes": 43960,
-    "integrity": "sha384-H8S91eLdKmxRuefLarMCGqB0mAGPMTln55oUZwc3YfH6uKiLbiQEvLNPWJxDSZ50",
-    "rawBytes": 130336
+    "brBytes": 46835,
+    "gzBytes": 51178,
+    "integrity": "sha384-KHHH/Nw2eBgo9SPAvkMw+3Ty2r2n1avU54ZeA2+pVr7zkUag2orQNqhbBx2q/VHO",
+    "rawBytes": 157657
   },
   "/common/postfiat-private-share.bundle.js": {
     "brBytes": 178393,
@@ -18,9 +18,9 @@
     "rawBytes": 1247075
   },
   "/login/postfiat-login-bundle.js": {
-    "brBytes": 433516,
-    "gzBytes": 477972,
-    "integrity": "sha384-npjkbmVzOUJaxSpCU+9r1D5Ah2ZnAdqvvK2x75RUYCxP+tKnETbhSmnQNMtHLnRR",
-    "rawBytes": 2087134
+    "brBytes": 446863,
+    "gzBytes": 492717,
+    "integrity": "sha384-FWs9A7Ys9RVOCDO/KAjwKtyNrDUQmOKk+zSrUQtalB6CQJiG03dvFaA5XIVE83V1",
+    "rawBytes": 2143578
   }
 }

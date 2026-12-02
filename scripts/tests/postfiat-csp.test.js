@@ -131,7 +131,7 @@ test('worker global exposes all PQC exports and completes KEM, signature and /4h
     const api = context.self.PostFiatPqc;
     const modules = await Promise.all([
         import('../../src/common/pqc-provider.mjs'), import('../../src/common/pqc-envelope.mjs'),
-        import('../../src/common/pqc-pad-crypto.mjs'),
+        import('../../src/common/pqc-pad-crypto.mjs'), import('../../src/common/pqc-mailbox-drive.mjs'),
     ]);
     assert.deepEqual(Object.keys(api).sort(), Object.keys(Object.assign({}, ...modules)).sort());
 

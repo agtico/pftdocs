@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //import nacl from 'tweetnacl/nacl-fast';
+import '../common/pqc-browser-entry.mjs';
 import { Module } from './types';
 //import { TestModule, TestModuleObject } from './modules/test';
 

@@ -121,25 +121,25 @@ flowchart TD
 ### Lane 2E — Wallet Login v2 & `/block/v2/` Client Flow (Auth Agent)
 **Owned files:** `src/common/postfiat-wallet-auth.js`, `src/common/outer/login-block.js`, `www/common/common-login.js`, `www/common/outer/local-store.js`, `scripts/tests/postfiat-wallet-auth.test.js`, `scripts/tests/postfiat-local-store.test.js`
 
-- [ ] Implement `/block/v2/<blockLocator>` serialization, signing (`blockAuthBundle`), CAS `409 Conflict` merge-and-retry, local `lastSeenBlockVersion` rollback check (`E_BLOCK_ROLLBACK`), and Ancestor Proof v2 in `src/common/outer/login-block.js`.
-- [ ] Wire Path A fresh-device recovery (`24-word mnemonic → accountWrapKey → /block/v2/<blockLocator> → { driveRootSecret, activeKemEpochs }`) and Path B/C passphrase-change locator move in `postfiat-wallet-auth.js` & `www/common/common-login.js`.
-- [ ] Implement automatic v1-to-v2 account upgrade-at-login (detecting `0x00` login block, generating `driveRootSecret` + `epochKemSeed_1`, registering `pubkey_registry` bundles, keeping migrated `/2/` drive entries tagged `not-protected`).
-- [ ] Pass `postfiat-wallet-auth.test.js` & `postfiat-local-store.test.js` including multi-device CAS conflict and rollback rejection tests.
+- [X] Implement `/block/v2/<blockLocator>` serialization, signing (`blockAuthBundle`), CAS `409 Conflict` merge-and-retry, local `lastSeenBlockVersion` rollback check (`E_BLOCK_ROLLBACK`), and Ancestor Proof v2 in `src/common/outer/login-block.js`.
+- [X] Wire Path A fresh-device recovery (`24-word mnemonic → accountWrapKey → /block/v2/<blockLocator> → { driveRootSecret, activeKemEpochs }`) and Path B/C passphrase-change locator move in `postfiat-wallet-auth.js` & `www/common/common-login.js`.
+- [X] Implement automatic v1-to-v2 account upgrade-at-login (detecting `0x00` login block, generating `driveRootSecret` + `epochKemSeed_1`, registering `pubkey_registry` bundles, keeping migrated `/2/` drive entries tagged `not-protected`).
+- [X] Pass `postfiat-wallet-auth.test.js` & `postfiat-local-store.test.js` including multi-device CAS conflict and rollback rejection tests.
 
 ### Lane 2F — Internal Mailboxes, 1:1 Chat & Drive Provenance (Worker Agent)
 **Owned files:** `src/worker/modules/mailbox.js`, `src/worker/modules/messenger.js`, `src/worker/modules/support.js`, `src/worker/modules/drive.js` *(or drive module)*, `scripts/tests/postfiat-pqc-mailbox.test.mjs` *(new)*
 
-- [ ] Wire CryptPad internal mailboxes (`mailbox.js`, `support.js`) onto `pqc-envelope.mjs` (`HybridKEM` + inner `ML-DSA-87`, 365-day replay cache, `delayed` tagging, contact pinning for non-wallet Path C contacts).
-- [ ] Replace `Curve.deriveKeys` 1:1 chats (`messenger.js`) with `/4h/` channels whose 32-byte seed is delivered via PQ mailbox.
-- [ ] Implement `epochProvenance` tracking on encrypted drive entries (`local-only`, `shared-pq`, `passphrase-bounded`, `not-protected`, `unknown` per `§1.3.1`), permanently flipping an epoch to `not-protected` on any acknowledged classical share.
-- [ ] Pass `scripts/tests/postfiat-pqc-mailbox.test.mjs` (steady-state `6,329 B` framing check, replay rejection, `epochProvenance` state machine).
+- [X] Wire CryptPad internal mailboxes (`mailbox.js`, `support.js`) onto `pqc-envelope.mjs` (`HybridKEM` + inner `ML-DSA-87`, 365-day replay cache, `delayed` tagging, contact pinning for non-wallet Path C contacts).
+- [X] Replace `Curve.deriveKeys` 1:1 chats (`messenger.js`) with `/4h/` channels whose 32-byte seed is delivered via PQ mailbox.
+- [X] Implement `epochProvenance` tracking on encrypted drive entries (`local-only`, `shared-pq`, `passphrase-bounded`, `not-protected`, `unknown` per `§1.3.1`), permanently flipping an epoch to `not-protected` on any acknowledged classical share.
+- [X] Pass `scripts/tests/postfiat-pqc-mailbox.test.mjs` (steady-state `6,329 B` framing check, replay rejection, `epochProvenance` state machine).
 
 ### Lane 2G — Rollup Bundles, Static Compression & CSP/SRI (Build Agent)
 **Owned files:** `rollup.postfiat.config.mjs`, `rollup.postfiat-share.config.mjs`, `scripts/postfiat-build-login-bundle.js`, `scripts/postfiat-compress-static.js`, `scripts/tests/postfiat-csp.test.js`
 
-- [ ] Update Rollup configs and login-bundle builder to bundle `@noble/post-quantum` and `src/common/pqc-*.mjs` cleanly into `postfiat-wallet-core.bundle.js`, `postfiat-private-share.bundle.js`, and `postfiat-login-bundle.js` (tree-shaken, compressed `.br`/`.gz`, verified running inside the `httpUnsafeOrigin` crypto worker).
-- [ ] Emit SHA-384 SRI hashes for built static assets and verify CSP compliance via `postfiat-csp.test.js`.
-- [ ] Confirm `npm run build:postfiat && npm run build:postfiat-share && npm run postfiat:build-login-bundle && npm run postfiat:compress-static` succeeds cleanly with acceptable bundle sizes.
+- [X] Update Rollup configs and login-bundle builder to bundle `@noble/post-quantum` and `src/common/pqc-*.mjs` cleanly into `postfiat-wallet-core.bundle.js`, `postfiat-private-share.bundle.js`, and `postfiat-login-bundle.js` (tree-shaken, compressed `.br`/`.gz`, verified running inside the `httpUnsafeOrigin` crypto worker).
+- [X] Emit SHA-384 SRI hashes for built static assets and verify CSP compliance via `postfiat-csp.test.js`.
+- [X] Confirm `npm run build:postfiat && npm run build:postfiat-share && npm run postfiat:build-login-bundle && npm run postfiat:compress-static` succeeds cleanly with acceptable bundle sizes.
 
 ---
 
@@ -184,5 +184,5 @@ flowchart TD
 
 - [X] Wave 0 merged → `npm run test:postfiat` passes with real `ML-KEM-1024`/`ML-DSA-87` KATs.
 - [X] Wave 1 (4 parallel worktrees: 1A + 1B + 1C + 1D) merged cleanly with zero file conflicts → all new unit tests green.
-- [ ] Wave 2 (3 parallel worktrees: 2E + 2F + 2G) merged → all 3 Rollup bundles built & compressed, `npm run test:postfiat` green.
+- [X] Wave 2 (3 parallel worktrees: 2E + 2F + 2G) merged → all 3 Rollup bundles built & compressed, `npm run test:postfiat` green.
 - [ ] Wave 3 (2 parallel worktrees: 3H + 3I) merged → all adversarial, 2-editor CDP, live relay, and legacy regression tests green.
