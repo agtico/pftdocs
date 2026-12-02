@@ -1,0 +1,26 @@
+{
+  "/common/postfiat-pqc.bundle.js": {
+    "brBytes": 39927,
+    "gzBytes": 43960,
+    "integrity": "sha384-H8S91eLdKmxRuefLarMCGqB0mAGPMTln55oUZwc3YfH6uKiLbiQEvLNPWJxDSZ50",
+    "rawBytes": 130336
+  },
+  "/common/postfiat-private-share.bundle.js": {
+    "brBytes": 178393,
+    "gzBytes": 255463,
+    "integrity": "sha384-+qPjRW+Nq0sZyxgin7on8VBzgdxMsQWvPaStCc6O6hrclCQJUH4NuoaQDFgKh3i6",
+    "rawBytes": 824901
+  },
+  "/common/postfiat-wallet-core.bundle.js": {
+    "brBytes": 312305,
+    "gzBytes": 400788,
+    "integrity": "sha384-j20NIGu9sevtid7qhykRbtvGwPzA+G/oKqI2sMtYmHN9fSIpcX+aUL/GsA1AS/FW",
+    "rawBytes": 1247075
+  },
+  "/login/postfiat-login-bundle.js": {
+    "brBytes": 433516,
+    "gzBytes": 477972,
+    "integrity": "sha384-npjkbmVzOUJaxSpCU+9r1D5Ah2ZnAdqvvK2x75RUYCxP+tKnETbhSmnQNMtHLnRR",
+    "rawBytes": 2087134
+  }
+}
