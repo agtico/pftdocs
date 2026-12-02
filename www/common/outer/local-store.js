@@ -12,6 +12,7 @@ define([
 ], function (Constants, Hash, Cache, localForage, AppConfig, Util) {
     var LocalStore = {};
     var pftWalletSessionKey = 'PFT_wallet_session';
+    var pqcSessionKey = 'PFT_pqc_login';
     var pftSessionWalletStorageKey = 'PFT_session_wallet';
     var pftLastWalletAddressKey = 'PFT_last_wallet_address';
     var cryptpadStorePrefix = 'CRYPTPAD_STORE|';
@@ -71,6 +72,7 @@ define([
         });
     };
     var walletLoginSessionKeys = [
+        pqcSessionKey,
         pftWalletSessionKey,
         Constants.userNameKey,
         Constants.userHashKey,
@@ -186,6 +188,9 @@ define([
     var hasWalletSession = function () {
         return sessionStorage[pftWalletSessionKey] === '1';
     };
+    var hasTabLogin = function () {
+        return hasWalletSession() || Boolean(sessionStorage.getItem(pqcSessionKey));
+    };
     var hasPersistentWalletLogin = function () {
         return !hasWalletSession() &&
             isWalletAddress(localStorage[Constants.userNameKey]) &&
@@ -203,6 +208,57 @@ define([
     var startWalletSessionResponder = function () {
         stopWalletSessionResponder();
         return false;
+    };
+
+    // A dedicated IndexedDB survives logout's localStorage.clear() and cache clears.
+    // The origin-wide lock serializes read/compare/write across tabs.
+    var blockVersions;
+    var checkLocator = function (locator) {
+        if (typeof locator !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(locator)) {
+            throw new Error('E_BLOCK_LOCATOR');
+        }
+    };
+    var positiveVersion = function (value) {
+        return Number.isSafeInteger(value) && value > 0;
+    };
+    LocalStore.getLastSeenBlockVersion = async function (locator) {
+        checkLocator(locator);
+        if (!blockVersions) {
+            blockVersions = localForage.createInstance({
+                name: 'postfiat_login_versions', driver: localForage.INDEXEDDB
+            });
+        }
+        var version = await blockVersions.getItem(locator);
+        if (version === null) { return 0; }
+        if (!positiveVersion(version)) { throw new Error('E_BLOCK_VERSION'); }
+        return version;
+    };
+    LocalStore.rememberBlockVersion = async function (locator, version) {
+        checkLocator(locator);
+        if (!positiveVersion(version)) { throw new Error('E_BLOCK_VERSION'); }
+        return navigator.locks.request('pftdocs:block-version:' + locator, async function () {
+            var seen = await LocalStore.getLastSeenBlockVersion(locator);
+            if (version < seen) {
+                throw Object.assign(new Error('E_BLOCK_ROLLBACK'), {code: 'E_BLOCK_ROLLBACK'});
+            }
+            if (version > seen) { await blockVersions.setItem(locator, version); }
+        });
+    };
+
+    function publicLoginMetadata(data) {
+        var {blockLocator, blockVersion, activeKemEpoch, suiteId, upgradedFromV1} = data;
+        checkLocator(blockLocator);
+        if (!positiveVersion(blockVersion) || !positiveVersion(activeKemEpoch) ||
+                activeKemEpoch > 0xffffffff || ![1, 2].includes(suiteId) ||
+                typeof upgradedFromV1 !== 'boolean') { throw new Error('E_PQC_SESSION'); }
+        return {blockLocator, blockVersion, activeKemEpoch, suiteId, upgradedFromV1};
+    }
+    LocalStore.setPqcSession = function (data) {
+        sessionStorage.setItem(pqcSessionKey, JSON.stringify(publicLoginMetadata(data)));
+    };
+    LocalStore.getPqcSession = function () {
+        var raw = sessionStorage.getItem(pqcSessionKey);
+        return raw && publicLoginMetadata(JSON.parse(raw));
     };
 
     LocalStore.setThumbnail = function (key, value, cb) {
@@ -237,7 +293,7 @@ define([
     };
 
     LocalStore.getUserHash = function () {
-        var store = hasWalletSession() ? sessionStorage : localStorage;
+        var store = hasTabLogin() ? sessionStorage : localStorage;
         var hash = store[Constants.userHashKey];
 
         if (['undefined', 'undefined/'].indexOf(hash) !== -1) {
@@ -248,7 +304,7 @@ define([
         if (hash) {
             var sHash = Hash.serializeHash(hash);
             if (sHash !== hash) {
-                if (hasWalletSession()) {
+                if (hasTabLogin()) {
                     safeSessionSet(Constants.userHashKey, sHash);
                 } else {
                     safeSet(Constants.userHashKey, sHash);
@@ -261,42 +317,42 @@ define([
 
     LocalStore.setUserHash = function (hash) {
         var sHash = Hash.serializeHash(hash);
-        if (hasWalletSession()) { return void safeSessionSet(Constants.userHashKey, sHash); }
+        if (hasTabLogin()) { return void safeSessionSet(Constants.userHashKey, sHash); }
         safeSet(Constants.userHashKey, sHash);
     };
 
     LocalStore.getBlockHash = function () {
-        if (hasWalletSession()) { return sessionStorage[Constants.blockHashKey]; }
+        if (hasTabLogin()) { return sessionStorage[Constants.blockHashKey]; }
         if (hasPersistentWalletLogin()) { return; }
         return localStorage[Constants.blockHashKey];
     };
 
     LocalStore.setBlockHash = function (hash) {
-        if (hasWalletSession()) { return void safeSessionSet(Constants.blockHashKey, hash); }
+        if (hasTabLogin()) { return void safeSessionSet(Constants.blockHashKey, hash); }
         safeSet(Constants.blockHashKey, hash);
     };
 
     LocalStore.getSessionToken = function () {
-        if (hasWalletSession()) { return sessionStorage[Constants.sessionJWT]; }
+        if (hasTabLogin()) { return sessionStorage[Constants.sessionJWT]; }
         return localStorage[Constants.sessionJWT];
     };
 
     LocalStore.setSessionToken = function (token) {
-        if (hasWalletSession()) { return void safeSessionSet(Constants.sessionJWT, token); }
+        if (hasTabLogin()) { return void safeSessionSet(Constants.sessionJWT, token); }
         safeSet(Constants.sessionJWT, token);
     };
 
     LocalStore.getSSOSeed = function () {
-        if (hasWalletSession()) { return sessionStorage[Constants.ssoSeed]; }
+        if (hasTabLogin()) { return sessionStorage[Constants.ssoSeed]; }
         return localStorage[Constants.ssoSeed];
     };
     LocalStore.setSSOSeed = function (seed) {
-        if (hasWalletSession()) { return void safeSessionSet(Constants.ssoSeed, seed); }
+        if (hasTabLogin()) { return void safeSessionSet(Constants.ssoSeed, seed); }
         safeSet(Constants.ssoSeed, seed);
     };
 
     LocalStore.getAccountName = function () {
-        if (hasWalletSession()) { return sessionStorage[Constants.userNameKey]; }
+        if (hasTabLogin()) { return sessionStorage[Constants.userNameKey]; }
         if (hasPersistentWalletLogin()) { return; }
         return localStorage[Constants.userNameKey];
     };
@@ -317,7 +373,8 @@ define([
     };
 
     LocalStore.isLoggedIn = function () {
-        return window.CP_logged_in || typeof LocalStore.getBlockHash() === "string";
+        return window.CP_logged_in || typeof LocalStore.getBlockHash() === "string" ||
+            Boolean(LocalStore.getPqcSession() && LocalStore.getUserHash());
     };
 
     LocalStore.getDriveRedirectPreference = function () {
@@ -374,6 +431,21 @@ define([
             return void clearPostFiatWalletSwitchStores(finishLogin);
         }
         finishLogin();
+    };
+    LocalStore.pqcLogin = function (userHash, name, metadata, isWallet, cb) {
+        // Reuse the legacy drive capability only on the outer origin for this tab.
+        if (isWallet) {
+            return LocalStore.walletLogin(userHash, undefined, name, function () {
+                LocalStore.setPqcSession(metadata);
+                cb();
+            });
+        }
+        removeLocalLogin();
+        removeWalletSession();
+        LocalStore.setPqcSession(metadata);
+        sessionStorage.setItem(Constants.userHashKey, Hash.serializeHash(userHash));
+        sessionStorage.setItem(Constants.userNameKey, name);
+        cb();
     };
     LocalStore.lockWallet = function (cb) {
         removeWalletSession();

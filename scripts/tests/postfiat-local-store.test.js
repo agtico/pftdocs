@@ -39,7 +39,7 @@ const makeStorage = () => ({
     },
 });
 
-const loadLocalStore = () => {
+const loadLocalStore = (versions = new Map()) => {
     const localStorage = makeStorage();
     const sessionStorage = makeStorage();
     const events = {
@@ -52,12 +52,22 @@ const loadLocalStore = () => {
         localStorage,
         sessionStorage,
         window: {},
+        navigator: {locks: {request: (_key, operation) => operation()}},
         define(_deps, factory) {
             LocalStore = factory(
                 Constants,
                 { serializeHash: (hash) => hash, createRandomHash: () => '/anon/hash/' },
                 { clear: (cb) => { events.cacheClears++; if (cb) { cb(); } } },
                 {
+                    INDEXEDDB: 'asyncStorage',
+                    createInstance({name, driver}) {
+                        assert.equal(name, 'postfiat_login_versions');
+                        assert.equal(driver, 'asyncStorage');
+                        return {
+                            getItem: key => versions.get(key) ?? null,
+                            setItem: (key, value) => versions.set(key, value),
+                        };
+                    },
                     setItem() {},
                     getItem() {},
                     clear(cb) {
@@ -414,4 +424,42 @@ test('/logout preserves Post Fiat browser-local secrets stored through the frame
     assert.equal(events.localForageClears, 1);
     assert.equal(events.cacheClears, 1);
     assert.equal(window.location.href, '/login/');
+});
+
+test('PQ version pins survive wallet changes, lock, logout and reload', async () => {
+    const versions = new Map();
+    const a = 'A'.repeat(43), b = 'B'.repeat(43);
+    const {LocalStore} = loadLocalStore(versions);
+    assert.equal(await LocalStore.getLastSeenBlockVersion(a), 0);
+    await LocalStore.rememberBlockVersion(a, 3);
+    await LocalStore.rememberBlockVersion(a, 3);
+    await LocalStore.rememberBlockVersion(b, 1);
+    await assert.rejects(LocalStore.rememberBlockVersion(a, 2), {code: 'E_BLOCK_ROLLBACK'});
+    LocalStore.walletLogin(undefined, 'block', 'rKxpJQ6hLWYbo7p1oo7WHjrcrRFv1TUQeC');
+    LocalStore.lockWallet();
+    LocalStore.logout();
+    const next = loadLocalStore(versions).LocalStore;
+    assert.equal(await next.getLastSeenBlockVersion(a), 3);
+    assert.equal(await next.getLastSeenBlockVersion(b), 1);
+    versions.set(b, 'corrupt');
+    await assert.rejects(next.getLastSeenBlockVersion(b), /E_BLOCK_VERSION/);
+});
+
+test('PQ session metadata is allowlisted, private to the tab and cleared on wallet lock', () => {
+    const {LocalStore, sessionStorage, localStorage} = loadLocalStore();
+    const publicData = {blockLocator: 'A'.repeat(43), blockVersion: 5, activeKemEpoch: 2,
+        suiteId: 1, upgradedFromV1: true};
+    for (const walletLogin of [false, true]) {
+        LocalStore.pqcLogin('/2/edit/legacy/', walletLogin ? 'rKxpJQ6hLWYbo7p1oo7WHjrcrRFv1TUQeC' : 'alice',
+            {...publicData, accountWrapKey: 'secret', driveRootSecret: 'secret'}, walletLogin, () => {});
+        assert.equal(LocalStore.isLoggedIn(), true);
+        assert.equal(LocalStore.getUserHash(), '/2/edit/legacy/');
+        assert.equal(LocalStore.isWalletSession(), walletLogin);
+        assert.deepEqual(JSON.parse(JSON.stringify(LocalStore.getPqcSession())), publicData);
+        assert.equal(LocalStore.exportWalletSession(), undefined);
+        assert.doesNotMatch(JSON.stringify(sessionStorage), /secret/);
+        assert.doesNotMatch(JSON.stringify(localStorage), /PFT_pqc_login|secret|legacy/);
+        LocalStore.lockWallet();
+        assert.equal(LocalStore.getPqcSession(), null);
+    }
 });
