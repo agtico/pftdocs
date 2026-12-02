@@ -5,9 +5,11 @@
 
 const Fs = require('node:fs');
 const Path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
 const root = Path.resolve(__dirname, '..');
 const output = Path.join(root, 'www/login/postfiat-login-bundle.js');
+const pqcBundle = '/common/postfiat-pqc.bundle.js';
 
 // The login route is intentionally packaged separately. Tor amplifies the cost of
 // RequireJS' dependency discovery because every newly discovered module adds a
@@ -38,6 +40,7 @@ const modules = [
     ['/common/common-interface.js', 'www/common/common-interface.js'],
     ['/common/outer/local-store.js', 'www/common/outer/local-store.js'],
     ['/common/common-constants.js', 'www/common/common-constants.js'],
+    [pqcBundle, 'www' + pqcBundle],
     ['/common/common-hash.js', 'www/common/common-hash.js'],
     ['/common/cache-store.js', 'www/common/cache-store.js'],
     ['/components/localforage/dist/localforage.min.js', 'www/components/localforage/dist/localforage.min.js'],
@@ -107,15 +110,28 @@ const resolveSourcePath = (relativePath) => {
     if (relativePath.startsWith('www/common/')) {
         candidates.push(relativePath.replace(/^www\/common\//u, 'src/common/'));
     }
+    if (relativePath.startsWith('www/components/')) {
+        candidates.push(relativePath.replace(/^www\/components\//u, 'node_modules/'));
+    }
     const match = candidates.find((candidate) => Fs.existsSync(Path.join(root, candidate)));
     if (!match) { throw new Error(`Missing login bundle source: ${relativePath}`); }
     return [match, Path.join(root, match)];
 };
 
+if (!Fs.existsSync(Path.join(root, 'www' + pqcBundle))) {
+    execFileSync(process.execPath, [
+        require.resolve('rollup/dist/bin/rollup'), '-c', 'rollup.postfiat-pqc.config.mjs',
+    ], { cwd: root, stdio: 'inherit' });
+}
+
 for (const [id, relativePath] of modules) {
     const [, sourcePath] = resolveSourcePath(relativePath);
     const source = Fs.readFileSync(sourcePath, 'utf8');
-    chunks.push(`\n/* ${id} */\n`, nameAnonymousModule(id, source), '\n');
+    // The PQC classic script registers its global immediately, before AMD boot.
+    const moduleSource = id === pqcBundle
+        ? source + `\ndefine(${JSON.stringify(id)}, [], function () { return globalThis.PostFiatPqc; });`
+        : nameAnonymousModule(id, source);
+    chunks.push(`\n/* ${id} */\n`, moduleSource, '\n');
 }
 
 chunks.push(
