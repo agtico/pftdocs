@@ -32,6 +32,7 @@ define([
     '/app/postfiat/chat-state.js',
     '/app/postfiat/chat-context.js',
     '/app/postfiat/docs-data.js',
+    '/app/postfiat/pqc-migration.js',
     '/app/postfiat/superthink-engine.js',
     '/app/postfiat/peer-messages.js',
     '/app/postfiat/app-state.js',
@@ -43,7 +44,7 @@ define([
              PostFiatPrivateShareBundle, Marked, Hyperjson, TaskNodeFormat,
              TaskNodeCache, Odv, AiProviders, OpenRouterCatalog, RunPodConfig,
              RunPodClient, PostFiatStorage, ChatState, ChatContext, DocsData,
-             SuperthinkEngine, PeerMessages, AppState) {
+             PqcMigration, SuperthinkEngine, PeerMessages, AppState) {
 
     var APP = {
         route: AppState.getInitialRoute(window.location.hash),
@@ -125,6 +126,17 @@ define([
         peerPaymentStatus: '',
         peerBalance: null,
         peerBalanceStatus: '',
+        activeDoc: null,
+        upgradeDoc: null,
+        upgradeIncludeHistory: true,
+        upgradeRunning: false,
+        upgradeStatus: '',
+        upgradeResult: null,
+        tombstoneNotices: {},
+        kemState: null,
+        kemRotationRunning: false,
+        kemRotationStatus: '',
+        kemAutoCheckDone: false,
     };
 
     var CHAT_BOTTOM_THRESHOLD = 96;
@@ -3207,6 +3219,7 @@ define([
         APP.wallet = session.wallet;
         APP.walletSession = session;
         APP.walletStatus = 'Unlocked';
+        scheduleStartupKemRotationCheck();
         return session;
     };
 
@@ -3254,6 +3267,7 @@ define([
             APP.walletSession = null;
             clearInboxDirectoryState();
             clearTaskNodeState();
+            clearKemHygieneState();
             APP.peerLoaded = false;
             APP.peerBalance = null;
             APP.walletStatus = 'Locked';
@@ -3275,6 +3289,7 @@ define([
             APP.walletSession = null;
             clearInboxDirectoryState();
             clearTaskNodeState();
+            clearKemHygieneState();
             APP.peerLoaded = false;
             APP.peerBalance = null;
             openTopLevel('/login/');
@@ -3297,6 +3312,7 @@ define([
         APP.walletSession = null;
         clearInboxDirectoryState();
         clearTaskNodeState();
+        clearKemHygieneState();
         APP.peerLoaded = false;
         APP.peerBalance = null;
         APP.walletStatus = 'Locked';
@@ -3905,6 +3921,523 @@ define([
         });
     };
 
+    var PQC_KEM_STATE_STORAGE_PREFIX = 'PFT_pqc_kem_epoch_state_v1:';
+    var PQC_KEM_PURGE_SYNC_CHANNEL = 'PFT_pqc_kem_purge_sync_v1';
+    var kemPurgeSyncChannel = null;
+
+    var getKemStateStorageKey = function (walletAddress) {
+        return PQC_KEM_STATE_STORAGE_PREFIX + String(walletAddress || 'default');
+    };
+
+    var clearKemHygieneState = function () {
+        APP.kemState = null;
+        APP.kemRotationRunning = false;
+        APP.kemRotationStatus = '';
+        APP.kemAutoCheckDone = false;
+    };
+
+    var buildInitialKemState = function () {
+        var nowIso = new Date().toISOString();
+        return {
+            kemEpoch: 1,
+            rotatedAt: nowIso,
+            blockVersion: 1,
+            activeKemEpochs: [{
+                epoch: 1,
+                seed: '',
+                createdAt: nowIso,
+                expiresAt: null
+            }]
+        };
+    };
+
+    var persistLocalKemState = function (walletAddress, kemState) {
+        if (!walletAddress || !kemState) { return; }
+        var serializable = {
+            kemEpoch: kemState.kemEpoch,
+            rotatedAt: kemState.rotatedAt,
+            blockVersion: kemState.blockVersion || 1,
+            lastPurgeSyncAt: kemState.lastPurgeSyncAt || null,
+            activeKemEpochs: (kemState.activeKemEpochs || []).map(function (entry) {
+                return {
+                    epoch: entry.epoch,
+                    createdAt: entry.createdAt || null,
+                    expiresAt: entry.expiresAt || null
+                };
+            })
+        };
+        writeAiStoredJson(getKemStateStorageKey(walletAddress), serializable);
+    };
+
+    var loadLocalKemState = function (walletAddress) {
+        var stored = walletAddress ? readAiStoredJson(getKemStateStorageKey(walletAddress)) : null;
+        if (stored && Number.isInteger(stored.kemEpoch) && Array.isArray(stored.activeKemEpochs)) {
+            return stored;
+        }
+        var initial = buildInitialKemState();
+        if (walletAddress) {
+            persistLocalKemState(walletAddress, initial);
+        }
+        return initial;
+    };
+
+    var ensureKemPurgeSyncChannel = function () {
+        if (kemPurgeSyncChannel || typeof BroadcastChannel !== 'function') {
+            return kemPurgeSyncChannel;
+        }
+        try {
+            kemPurgeSyncChannel = new BroadcastChannel(PQC_KEM_PURGE_SYNC_CHANNEL);
+            kemPurgeSyncChannel.onmessage = function (ev) {
+                var record = ev && ev.data;
+                if (!record || record.type !== PqcMigration.KEM_EPOCH_PURGE_SYNC_TYPE) { return; }
+                var addr = getActiveWalletAddress();
+                if (!addr || (record.walletAddress && record.walletAddress !== addr)) { return; }
+                if (!APP.kemState) {
+                    APP.kemState = loadLocalKemState(addr);
+                }
+                try {
+                    var applied = PqcMigration.applyRemotePurgeSync(APP.kemState, record);
+                    APP.kemState = applied.state;
+                    persistLocalKemState(addr, APP.kemState);
+                    if (applied.purgedEpochs.length) {
+                        APP.kemRotationStatus = 'Synced purge of expired KEM epoch(s): ' +
+                            applied.purgedEpochs.join(', ') + '.';
+                    }
+                    render();
+                } catch (err) {
+                    console.error(err);
+                }
+            };
+        } catch (err) {
+            kemPurgeSyncChannel = null;
+        }
+        return kemPurgeSyncChannel;
+    };
+
+    var executeKemRotation = function (manual) {
+        var walletAddress = getActiveWalletAddress();
+        if (!walletAddress) {
+            APP.kemRotationStatus = 'Unlock your Post Fiat wallet before rotating KEM keys.';
+            render();
+            return Promise.resolve(null);
+        }
+        if (APP.kemRotationRunning) {
+            return Promise.resolve(null);
+        }
+        if (!APP.kemState) {
+            APP.kemState = loadLocalKemState(walletAddress);
+        }
+        APP.kemRotationRunning = true;
+        APP.kemRotationStatus = manual ? 'Rotating KEM keys...' : 'Checking KEM key hygiene...';
+        render();
+
+        var relayList = parseRelayInput($('#pft-settings-relays').val() || getPostFiatRelays().join('\n'));
+        return PqcMigration.runKemEpochRotation({
+            kemState: APP.kemState,
+            nowMs: Date.now(),
+            manual: Boolean(manual),
+            blockVersion: APP.kemState.blockVersion || 1,
+            publishDirectoryV2: function () {
+                if (!relayList.length) { return null; }
+                return runWalletShareAction('PUBLISH_OWN_NOSTR_INBOX_DIRECTORY', {
+                    fallbackRelays: relayList,
+                    relayUrls: relayList,
+                    origin: getPostFiatNostrOrigin(),
+                    timeoutMs: 10000
+                }).catch(function (err) {
+                    console.error(err);
+                    return null;
+                });
+            },
+            broadcastPurgeSync: function (purgeSyncRecord) {
+                var ch = ensureKemPurgeSyncChannel();
+                if (ch) {
+                    try {
+                        ch.postMessage(Object.assign({ walletAddress: walletAddress }, purgeSyncRecord));
+                    } catch (err) {
+                        console.error(err);
+                    }
+                }
+            }
+        }).then(function (result) {
+            APP.kemRotationRunning = false;
+            APP.kemState = result.kemState;
+            persistLocalKemState(walletAddress, APP.kemState);
+            if (result.rotated) {
+                var purgeMsg = result.purgedEpochs.length
+                    ? ' Erased expired epoch(s): ' + result.purgedEpochs.join(', ') + '.'
+                    : '';
+                APP.kemRotationStatus = 'Rotated to KEM epoch ' + result.activeEpoch +
+                    ' (previous epoch retained for 30-day grace window).' + purgeMsg;
+                UI.log('Post-quantum KEM keys rotated to epoch ' + result.activeEpoch + '.');
+            } else if (result.pruned) {
+                APP.kemRotationStatus = 'Erased expired KEM epoch(s): ' +
+                    result.purgedEpochs.join(', ') + '.';
+            } else if (manual) {
+                APP.kemRotationStatus = 'KEM keys are up to date (epoch ' + result.activeEpoch + ').';
+            } else {
+                APP.kemRotationStatus = '';
+            }
+            render();
+            return result;
+        }).catch(function (err) {
+            console.error(err);
+            APP.kemRotationRunning = false;
+            APP.kemRotationStatus = (err && err.message) || 'Unable to rotate KEM keys.';
+            if (manual) { UI.warn(APP.kemRotationStatus); }
+            render();
+            return null;
+        });
+    };
+
+    var scheduleStartupKemRotationCheck = function () {
+        var walletAddress = getActiveWalletAddress();
+        if (!walletAddress) { return; }
+        APP.kemState = loadLocalKemState(walletAddress);
+        ensureKemPurgeSyncChannel();
+        if (APP.kemAutoCheckDone) { return; }
+        APP.kemAutoCheckDone = true;
+        var schedule = PqcMigration.evaluateKemRotationSchedule({
+            kemState: APP.kemState,
+            nowMs: Date.now()
+        });
+        if (schedule.rotationDue || schedule.needsPrune) {
+            setTimeout(function () {
+                executeKemRotation(false);
+            }, 0);
+        }
+    };
+
+    var generateFallback4hHash = function (docType, hasPassword) {
+        var bytes = new Uint8Array(32);
+        if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+            window.crypto.getRandomValues(bytes);
+        }
+        var bin = '';
+        for (var i = 0; i < bytes.length; i += 1) {
+            bin += String.fromCharCode(bytes[i]);
+        }
+        var b64url = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+        return '/4h/' + (docType || 'pad') + '/edit/' + b64url + '/' + (hasPassword ? 'p/' : '');
+    };
+
+    var downloadEncryptedHistoryBackup = function (backupPayload, title) {
+        try {
+            var blob = new Blob([JSON.stringify(backupPayload, null, 2)], {
+                type: 'application/json;charset=utf-8'
+            });
+            var url = URL.createObjectURL(blob);
+            var link = document.createElement('a');
+            var safeTitle = String(title || 'document').replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 48);
+            link.href = url;
+            link.download = safeTitle + '-history-backup.json';
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        } catch (err) {
+            console.error(err);
+        }
+        return backupPayload;
+    };
+
+    var readLegacyCheckpoint = function (doc) {
+        var href = getDocHref(doc, 'edit');
+        if (!href || !common || typeof common.getPad !== 'function') {
+            return Promise.resolve('');
+        }
+        var parsed;
+        try {
+            parsed = Hash.parsePadUrl(href);
+        } catch (err) {
+            return Promise.resolve('');
+        }
+        if (!parsed || !parsed.hash) {
+            return Promise.resolve('');
+        }
+        return new Promise(function (resolve) {
+            common.getPad({
+                hash: parsed.hash,
+                opts: { password: doc.password || '' }
+            }, function (err, value) {
+                if (err) { return void resolve(''); }
+                var parsedTombstone = PqcMigration.parseUpgradeTombstone(value);
+                if (parsedTombstone) {
+                    APP.tombstoneNotices[doc.id] = parsedTombstone;
+                }
+                resolve(typeof value === 'string' ? value : DocsData.extractText(value));
+            });
+        });
+    };
+
+    var inspectDocForTombstone = function (doc) {
+        if (!doc) { return; }
+        APP.activeDoc = doc;
+        if (doc.upgradeTombstone) {
+            APP.tombstoneNotices[doc.id] = PqcMigration.parseUpgradeTombstone(doc.upgradeTombstone);
+            render();
+            return;
+        }
+        if (PqcMigration.isUpgradeableLegacyDoc(doc)) {
+            readLegacyCheckpoint(doc).then(function () {
+                render();
+            });
+        }
+    };
+
+    var upgradeLegacyDocTo4h = function (doc) {
+        if (!doc || APP.upgradeRunning) { return; }
+        APP.upgradeDoc = doc;
+        APP.upgradeRunning = true;
+        APP.upgradeResult = null;
+        APP.upgradeStatus = 'Reading latest checkpoint and creating /4h/ document...';
+        render();
+
+        var docType = doc.type || 'pad';
+        var relayList = getPostFiatRelays();
+        var walletAddr = getActiveWalletAddress();
+
+        readLegacyCheckpoint(doc).then(function (checkpointContent) {
+            return PqcMigration.executeDocumentUpgradeTo4h({
+                legacyDoc: doc,
+                checkpointContent: checkpointContent,
+                pinnedContacts: APP.contacts || [],
+                includeHistoryExport: Boolean(APP.upgradeIncludeHistory),
+                senderKeyId: (APP.inboxDirectory && APP.inboxDirectory.pqKeyId) || '',
+                contactOwner: walletAddr || '',
+                exportEncryptedHistory: function (ctx) {
+                    var backup = {
+                        type: 'PFTDOCS_LOCAL_HISTORY_BACKUP',
+                        version: 1,
+                        sourceTitle: doc.title,
+                        exportedAt: ctx.exportedAt,
+                        content: ctx.checkpointContent
+                    };
+                    return downloadEncryptedHistoryBackup(backup, doc.title);
+                },
+                createNew4hDoc: function (createOpts) {
+                    var newHash;
+                    try {
+                        newHash = Hash.createRandomPqcHash(docType, createOpts.password || '', '4h');
+                    } catch (err) {
+                        newHash = generateFallback4hHash(docType, Boolean(createOpts.password));
+                    }
+                    var newHref = '/' + docType + '/#' + newHash;
+                    return queryOuter('Q_STORE_IN_TEAM', {
+                        href: newHref,
+                        password: createOpts.password || '',
+                        path: ['root'],
+                        title: createOpts.title,
+                        teamId: -1
+                    }).then(function () {
+                        return {
+                            title: createOpts.title,
+                            type: docType,
+                            href: newHref,
+                            password: createOpts.password || ''
+                        };
+                    });
+                },
+                writeV2Tombstone: function (tombstoneCtx) {
+                    APP.tombstoneNotices[doc.id] = PqcMigration.parseUpgradeTombstone(tombstoneCtx.tombstone);
+                    return Promise.resolve({
+                        written: true,
+                        tombstone: tombstoneCtx.tombstone
+                    });
+                },
+                deliverViaPqShare: function (shareCtx) {
+                    var contact = shareCtx.contact;
+                    var recipient = PostFiatContacts.toRecipient(contact);
+                    if (!recipient.relays || !recipient.relays.length) {
+                        recipient.relays = relayList;
+                    }
+                    return runWalletShareAction('PUBLISH_LIVE_PAD_PRIVATE_SHARE', {
+                        recipientDirectory: recipient,
+                        fallbackRelays: recipient.relays,
+                        directoryRelays: recipient.relays,
+                        origin: getPostFiatNostrOrigin(),
+                        href: shareCtx.newDoc.href,
+                        title: shareCtx.newDoc.title,
+                        mode: 'edit',
+                        timeoutMs: 10000
+                    });
+                }
+            });
+        }).then(function (result) {
+            APP.upgradeRunning = false;
+            APP.upgradeResult = result;
+            var summary = 'Upgraded "' + doc.title + '" to /4h/ (' + result.epochProvenance.status + '). ' +
+                'Encrypted /2/ tombstone recorded with zero /4h/ key material.';
+            if (result.deliveredContacts.length) {
+                summary += ' Delivered to ' + result.deliveredContacts.length + ' pinned PQ contact(s).';
+            }
+            if (result.unpinnedContacts.length) {
+                summary += ' Skipped ' + result.unpinnedContacts.length +
+                    ' unpinned contact(s) (never falls back to classical share).';
+            }
+            APP.upgradeStatus = summary;
+            UI.log('Document upgraded to post-quantum /4h/.');
+            return loadDrive().then(render);
+        }).catch(function (err) {
+            console.error(err);
+            APP.upgradeRunning = false;
+            APP.upgradeStatus = (err && err.message) || 'Unable to upgrade document to /4h/.';
+            UI.warn(APP.upgradeStatus);
+            render();
+        });
+    };
+
+    var renderProvenanceBadge = function (doc, opts) {
+        opts = opts || {};
+        var state = PqcMigration.inferEpochProvenance(doc);
+        var badge = PqcMigration.getEpochProvenanceBadge(state);
+        var pill = h('span.pft-pill.pft-pqc-badge.pft-pqc-tone-' + badge.tone, {
+            title: badge.tooltip,
+            'data-provenance': badge.state
+        }, opts.short ? badge.shortText : badge.label);
+        if (!opts.showDisclaimer || !badge.disclaimer) {
+            return pill;
+        }
+        return h('div.pft-pqc-badge-stack', [
+            pill,
+            h('div.pft-pqc-disclaimer', badge.disclaimer)
+        ]);
+    };
+
+    var renderTombstoneBanner = function (tombstone, doc) {
+        if (!tombstone) { return null; }
+        var openInbox = button('pft-secondary-button', 'Open PQ inbox', 'inbox');
+        $(openInbox).on('click', function () { setRoute('shared'); });
+        var dismiss = button('pft-table-button', 'Dismiss', 'close');
+        $(dismiss).on('click', function () {
+            if (doc && doc.id) { delete APP.tombstoneNotices[doc.id]; }
+            if (APP.activeDoc && doc && APP.activeDoc.id === doc.id) { APP.activeDoc = null; }
+            render();
+        });
+        return h('div.pft-warning-panel.pft-tombstone-banner', { role: 'status' }, [
+            h('div.pft-panel-heading', [
+                h('h2', tombstone.bannerTitle || 'Upgraded to quantum-resistant /4h/ copy'),
+                h('span.pft-pill.pft-pqc-badge.pft-pqc-tone-info', tombstone.newSuite || 'PQC_HYBRID_CNSA2_V1')
+            ]),
+            h('p', tombstone.note || tombstone.bannerMessage),
+            h('div.pft-actions-row', [openInbox, dismiss])
+        ]);
+    };
+
+    var renderUpgradePanel = function () {
+        if (!APP.upgradeDoc) { return null; }
+        var doc = APP.upgradeDoc;
+        var classified = PqcMigration.classifyContactsForPqDelivery(APP.contacts || []);
+        var historyToggle = h('input#pft-upgrade-history-toggle', {
+            type: 'checkbox',
+            checked: APP.upgradeIncludeHistory ? 'checked' : undefined
+        });
+        $(historyToggle).on('change', function () {
+            APP.upgradeIncludeHistory = $(historyToggle).is(':checked');
+        });
+        var confirmBtn = button('pft-primary-button',
+            APP.upgradeRunning ? 'Upgrading...' : 'Upgrade to /4h/ (PQ)', 'upload',
+            APP.upgradeRunning ? { disabled: 'disabled' } : {});
+        var closeBtn = button('pft-secondary-button', 'Close', 'close');
+        $(confirmBtn).on('click', function () { upgradeLegacyDocTo4h(doc); });
+        $(closeBtn).on('click', function () {
+            APP.upgradeDoc = null;
+            APP.upgradeStatus = '';
+            APP.upgradeResult = null;
+            render();
+        });
+        var openUpgradedBtn = APP.upgradeResult && APP.upgradeResult.newDoc ?
+            button('pft-primary-button', 'Open upgraded /4h/ doc', 'external-link') : null;
+        if (openUpgradedBtn) {
+            $(openUpgradedBtn).on('click', function () {
+                openHref(APP.upgradeResult.newDoc.href);
+            });
+        }
+        return h('section.pft-panel.pft-upgrade-panel', [
+            h('div.pft-panel-heading', [
+                h('h2', 'Upgrade "' + doc.title + '" to /4h/ (Post-Quantum)'),
+                renderProvenanceBadge(doc)
+            ]),
+            h('p.pft-view-meta',
+                'Creates a fresh 256-bit /4h/ document with the latest checkpoint only, writes an encrypted /2/ tombstone containing zero /4h/ keys, and delivers the new /4h/ link only to pinned PQ contacts.'),
+            h('label.pft-pqc-checkbox-row', { for: 'pft-upgrade-history-toggle' }, [
+                historyToggle,
+                h('span', 'Download encrypted history backup locally (never uploaded to /4h/)')
+            ]),
+            h('div.pft-pqc-contact-summary', [
+                h('span.pft-pill.pft-pqc-badge.pft-pqc-tone-info',
+                    classified.pinnedPqContacts.length + ' pinned PQ contact(s) eligible'),
+                classified.unpinnedContacts.length ?
+                    h('span.pft-pill.pft-pqc-badge.pft-pqc-tone-warning',
+                        classified.unpinnedContacts.length + ' unpinned contact(s) excluded (no classical fallback)') : ''
+            ]),
+            APP.upgradeStatus ? h('div.pft-aside-status', APP.upgradeStatus) : '',
+            h('div.pft-actions-row', [
+                openUpgradedBtn || confirmBtn,
+                closeBtn
+            ])
+        ]);
+    };
+
+    var renderKemHygienePanel = function () {
+        var walletAddress = APP.wallet && APP.wallet.address || '';
+        if (walletAddress && !APP.kemState) {
+            APP.kemState = loadLocalKemState(walletAddress);
+        }
+        var kemState = APP.kemState;
+        var schedule = kemState ? PqcMigration.evaluateKemRotationSchedule({
+            kemState: kemState,
+            nowMs: Date.now()
+        }) : null;
+        var rotateBtn = button('pft-primary-button#pft-rotate-kem-btn',
+            APP.kemRotationRunning ? 'Rotating...' : 'Rotate KEM Keys', 'refresh',
+            (!walletAddress || APP.kemRotationRunning) ? { disabled: 'disabled' } : {});
+        $(rotateBtn).on('click', function () {
+            executeKemRotation(true);
+        });
+        var statusTone = !schedule ? '' :
+            (schedule.rotationDue ? '.pft-warn' : '.pft-ok');
+        var statusLabel = !schedule ? 'Locked' :
+            (schedule.rotationDue ? 'Rotation due' : 'Healthy (Epoch ' + schedule.currentEpoch + ')');
+        var graceText = 'No prior epochs in 30-day grace window';
+        if (schedule) {
+            if (schedule.expiredGraceEpochs.length) {
+                graceText = schedule.expiredGraceEpochs.length + ' expired epoch(s) pending erasure';
+            } else if (schedule.activeGraceEpochs.length) {
+                graceText = schedule.activeGraceEpochs.map(function (entry) {
+                    return 'Epoch ' + entry.epoch + ' (' + entry.daysRemaining + 'd remaining)';
+                }).join(', ');
+            }
+        }
+        return h('section.pft-panel.pft-wide-panel.pft-kem-hygiene-panel', [
+            h('div.pft-panel-heading', [
+                h('h2', 'Post-Quantum Key Hygiene'),
+                h('span.pft-pill' + statusTone, statusLabel)
+            ]),
+            h('div.pft-settings-summary', [
+                h('div.pft-setting-row', [
+                    h('span', 'Current KEM epoch'),
+                    h('span.pft-mono', schedule ? 'Epoch ' + schedule.currentEpoch : 'Unlock wallet to inspect')
+                ]),
+                h('div.pft-setting-row', [
+                    h('span', '90-day rotation cadence'),
+                    h('span.pft-mono', schedule
+                        ? (schedule.rotationDue ? 'Due now' : 'Next rotation in ' + schedule.daysUntilRotation + ' day(s)')
+                        : '90 days')
+                ]),
+                h('div.pft-setting-row', [
+                    h('span', '30-day grace window'),
+                    h('span.pft-mono', graceText)
+                ])
+            ]),
+            APP.kemRotationStatus ? h('div.pft-inbox-status', [
+                h('span.pft-wallet-dot.pft-ok'),
+                h('span', APP.kemRotationStatus)
+            ]) : '',
+            h('div.pft-actions-row', [rotateBtn])
+        ]);
+    };
+
     var getPeerRelayList = function () {
         var value = $('#pft-peer-relays').val() || APP.peerRelaysInput ||
             getPostFiatRelays().join('\n');
@@ -4245,19 +4778,75 @@ define([
             return doc.title.toLowerCase().indexOf(APP.search.toLowerCase()) !== -1 ||
                 doc.type.toLowerCase().indexOf(APP.search.toLowerCase()) !== -1;
         });
+        var activeDocHeader = null;
+        if (APP.activeDoc) {
+            var activeTombstone = APP.tombstoneNotices[APP.activeDoc.id] ||
+                (APP.activeDoc.upgradeTombstone && PqcMigration.parseUpgradeTombstone(APP.activeDoc.upgradeTombstone));
+            var activeClose = button('pft-table-button', 'Close', 'close');
+            $(activeClose).on('click', function () {
+                APP.activeDoc = null;
+                render();
+            });
+            activeDocHeader = h('div.pft-panel.pft-active-doc-header', [
+                h('div.pft-panel-heading', [
+                    h('div', [
+                        h('h2', APP.activeDoc.title),
+                        renderProvenanceBadge(APP.activeDoc, { showDisclaimer: true })
+                    ]),
+                    activeClose
+                ]),
+                activeTombstone ? renderTombstoneBanner(activeTombstone, APP.activeDoc) : ''
+            ]);
+        }
         var rows = filtered.map(function (doc) {
             var openButton = button('pft-table-button', 'Open', 'external-link');
             var shareButton = button('pft-table-button', 'Share', 'share');
             var copyButton = button('pft-table-button', 'Copy link', 'link');
-            $(openButton).on('click', function () { openHref(getDocHref(doc, 'edit')); });
+            var upgradeButton = PqcMigration.isUpgradeableLegacyDoc(doc) ?
+                button('pft-table-button pft-upgrade-4h-button', 'Upgrade to /4h/ (PQ)', 'upload') : null;
+            var docTombstone = APP.tombstoneNotices[doc.id] ||
+                (doc.upgradeTombstone && PqcMigration.parseUpgradeTombstone(doc.upgradeTombstone));
+            $(openButton).on('click', function () {
+                inspectDocForTombstone(doc);
+                if (!docTombstone) {
+                    openHref(getDocHref(doc, 'edit'));
+                }
+            });
             $(shareButton).on('click', function () {
                 APP.shareDoc = doc;
                 APP.shareStatus = '';
                 render();
             });
             $(copyButton).on('click', function () {
-                copyText(getDocHref(doc, 'edit'), 'Link copied.');
+                var warn = PqcMigration.getClassicalShareWarning(doc);
+                copyText(getDocHref(doc, 'edit'), warn.isPqcUrl
+                    ? 'Link copied. Warning: sharing a /' + warn.urlVersion + '/ link classically marks this epoch not-protected.'
+                    : 'Link copied.');
             });
+            if (upgradeButton) {
+                $(upgradeButton).on('click', function () {
+                    APP.upgradeDoc = doc;
+                    APP.upgradeStatus = '';
+                    APP.upgradeResult = null;
+                    render();
+                });
+            }
+            var actionButtons = [openButton, shareButton, copyButton];
+            if (upgradeButton) {
+                actionButtons.push(upgradeButton);
+            }
+            var securityCellChildren = [
+                renderProvenanceBadge(doc, { showDisclaimer: true })
+            ];
+            if (docTombstone) {
+                var viewBannerBtn = button('pft-table-button pft-tombstone-pill-btn', 'Upgraded (/2/ Tombstone)', 'history');
+                $(viewBannerBtn).on('click', function () {
+                    APP.activeDoc = doc;
+                    APP.tombstoneNotices[doc.id] = docTombstone;
+                    render();
+                });
+                securityCellChildren.push(viewBannerBtn);
+            }
             return h('tr', [
                 h('td.pft-doc-title-cell', [
                     h('div.pft-doc-icon', doc.type.slice(0, 1).toUpperCase()),
@@ -4267,10 +4856,12 @@ define([
                     ])
                 ]),
                 h('td', h('span.pft-pill', doc.type)),
+                h('td.pft-doc-security-cell', securityCellChildren),
                 h('td', doc.atime ? new Date(doc.atime).toLocaleString() : ''),
-                h('td.pft-table-actions', [openButton, shareButton, copyButton])
+                h('td.pft-table-actions', actionButtons)
             ]);
         });
+        var upgradePanel = renderUpgradePanel();
         return h('section.pft-view', [
             h('div.pft-view-header', [
                 h('div', [
@@ -4283,11 +4874,14 @@ define([
                     h('span.pft-filter', 'Owned')
                 ])
             ]),
+            activeDocHeader || '',
+            upgradePanel || '',
             filtered.length ? h('div.pft-table-wrap', [
                 h('table.pft-table', [
                     h('thead', h('tr', [
                         h('th', 'Document'),
                         h('th', 'Type'),
+                        h('th', 'Security'),
                         h('th', 'Last opened'),
                         h('th', 'Actions')
                     ])),
@@ -6343,7 +6937,8 @@ define([
                         relayFailures.join(' | ')) : '',
                     APP.wallet ? h('div.pft-actions-row', [publishInbox, copyInbox, lockWallet]) :
                         renderWalletUnlockPanel('pft-settings-unlock')
-                ])
+                ]),
+                renderKemHygienePanel()
             ])
         ]);
     };
@@ -6362,6 +6957,7 @@ define([
             render();
         });
         $(send).on('click', shareDocument);
+        var shareClassicalWarn = PqcMigration.getClassicalShareWarning(APP.shareDoc);
         return h('aside.pft-share-aside', [
             h('div.pft-aside-header', [
                 h('div', [
@@ -6369,6 +6965,11 @@ define([
                     h('div.pft-view-meta', APP.shareDoc.title)
                 ]),
                 close
+            ]),
+            h('div.pft-share-provenance-box', [
+                renderProvenanceBadge(APP.shareDoc, { showDisclaimer: true }),
+                shareClassicalWarn.isPqcUrl ? h('div.pft-pqc-disclaimer',
+                    PqcMigration.SHARED_PQ_UI_NOTICE + '. Sharing classically marks this epoch not-protected.') : ''
             ]),
             h('label.pft-label', { for: 'pft-share-recipient' }, 'Recipient'),
             h('input.pft-input#pft-share-recipient', {

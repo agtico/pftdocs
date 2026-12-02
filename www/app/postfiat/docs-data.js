@@ -75,6 +75,85 @@ define([], function () {
         return out;
     };
 
+    var VALID_EPOCH_PROVENANCE = {
+        'local-only': true,
+        'shared-pq': true,
+        'passphrase-bounded': true,
+        'not-protected': true,
+        'unknown': true
+    };
+
+    var extractUrlVersion = function (href) {
+        var text = String(href || '');
+        var hashIdx = text.indexOf('#');
+        var fragment = hashIdx !== -1 ? text.slice(hashIdx + 1) : text;
+        var trimmed = fragment.charAt(0) === '/' ? fragment.slice(1) : fragment;
+        var parts = trimmed.split('/').filter(Boolean);
+        var ver = parts[0] || '';
+        if (ver === '4h' || ver === '4s' || ver === '1' || ver === '2' || ver === '3') {
+            return ver;
+        }
+        return '';
+    };
+
+    var isPasswordUrl = function (href) {
+        var text = String(href || '');
+        var hashIdx = text.indexOf('#');
+        var fragment = hashIdx !== -1 ? text.slice(hashIdx + 1) : text;
+        var parts = fragment.split('/').filter(Boolean);
+        return parts.length > 0 && parts[parts.length - 1] === 'p';
+    };
+
+    var normalizeEpochProvenance = function (rawProvenance, href, password) {
+        var status = '';
+        if (typeof(rawProvenance) === 'string' && VALID_EPOCH_PROVENANCE[rawProvenance]) {
+            return rawProvenance;
+        }
+        if (rawProvenance && typeof(rawProvenance) === 'object' &&
+                typeof(rawProvenance.status) === 'string' &&
+                VALID_EPOCH_PROVENANCE[rawProvenance.status]) {
+            return rawProvenance.status;
+        }
+        var urlVersion = extractUrlVersion(href);
+        if (urlVersion === '0' || urlVersion === '1' || urlVersion === '2') {
+            status = 'not-protected';
+        } else if (urlVersion === '4h' || urlVersion === '4s') {
+            status = (password || isPasswordUrl(href)) ? 'passphrase-bounded' : 'local-only';
+        } else {
+            status = 'unknown';
+        }
+        return status;
+    };
+
+    var normalizeUpgradeTombstone = function (raw) {
+        var candidate = raw;
+        if (!candidate) { return null; }
+        if (typeof(candidate) === 'string') {
+            try {
+                candidate = JSON.parse(candidate);
+            } catch (err) {
+                return null;
+            }
+        }
+        if (!candidate || typeof(candidate) !== 'object' ||
+                candidate.type !== 'PFTDOCS_UPGRADE_TOMBSTONE' ||
+                candidate.version !== 1) {
+            return null;
+        }
+        return {
+            type: 'PFTDOCS_UPGRADE_TOMBSTONE',
+            version: 1,
+            upgradedAt: typeof(candidate.upgradedAt) === 'string' ? candidate.upgradedAt : '',
+            newSuite: typeof(candidate.newSuite) === 'string' ? candidate.newSuite : 'PQC_HYBRID_CNSA2_V1',
+            deliveryChannel: typeof(candidate.deliveryChannel) === 'string' ? candidate.deliveryChannel : 'pq-inbox',
+            contactOwner: typeof(candidate.contactOwner) === 'string' ? candidate.contactOwner : '',
+            senderKeyId: typeof(candidate.senderKeyId) === 'string' ? candidate.senderKeyId : '',
+            newDocTitle: typeof(candidate.newDocTitle) === 'string' ? candidate.newDocTitle : '',
+            oldDocRef: typeof(candidate.oldDocRef) === 'string' ? candidate.oldDocRef : '',
+            note: typeof(candidate.note) === 'string' ? candidate.note : ''
+        };
+    };
+
     var normalizeDriveDocs = function (driveObject, opts) {
         var drive = (driveObject && driveObject.drive) || {};
         var filesData = drive.filesData || {};
@@ -89,6 +168,12 @@ define([], function () {
             var href = getUsableHref(data.href);
             var roHref = getUsableHref(data.roHref);
             var bestHref = href || roHref;
+            var urlVersion = extractUrlVersion(bestHref);
+            var password = data.password || '';
+            var epochProvenance = normalizeEpochProvenance(data.epochProvenance, bestHref, password);
+            var epochProvenanceRecord = (data.epochProvenance && typeof(data.epochProvenance) === 'object') ?
+                data.epochProvenance : null;
+            var upgradeTombstone = normalizeUpgradeTombstone(data.upgradeTombstone);
             return {
                 id: String(id),
                 title: data.filename || data.title || 'Untitled document',
@@ -97,6 +182,10 @@ define([], function () {
                 type: getDocType(bestHref, opts && opts.parsePadUrl || function () {
                     return { type: 'pad' };
                 }),
+                urlVersion: urlVersion,
+                epochProvenance: epochProvenance,
+                epochProvenanceRecord: epochProvenanceRecord,
+                upgradeTombstone: upgradeTombstone,
                 atime: data.atime || data.ctime || 0,
                 ctime: data.ctime || 0,
                 tags: data.tags || [],
@@ -104,7 +193,7 @@ define([], function () {
                 trash: Boolean(trashIds[String(id)]),
                 template: Boolean(templateIds[String(id)]),
                 channel: data.channel,
-                password: data.password || ''
+                password: password
             };
         }).filter(function (doc) {
             return getDocHref(doc, 'view');
@@ -196,12 +285,15 @@ define([], function () {
         collectTrashIds: collectTrashIds,
         compactText: compactText,
         extractText: extractText,
+        extractUrlVersion: extractUrlVersion,
         getDocHref: getDocHref,
         getDocType: getDocType,
         getUsableHref: getUsableHref,
         hyperjsonToText: hyperjsonToText,
         isHyperjsonNode: isHyperjsonNode,
         normalizeDriveDocs: normalizeDriveDocs,
+        normalizeEpochProvenance: normalizeEpochProvenance,
+        normalizeUpgradeTombstone: normalizeUpgradeTombstone,
         truncateText: truncateText
     };
 });
