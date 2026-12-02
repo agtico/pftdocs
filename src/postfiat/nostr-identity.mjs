@@ -5,6 +5,15 @@
 import { schnorr, secp256k1 } from '@noble/curves/secp256k1';
 
 import {
+    base64ToBytes, base64UrlToBytes, bytesToBase64, bytesToBase64Url, createPqcError,
+    ed25519KeyGen, hkdfSha512, mlDsa87KeyGen, mlKem1024KeyGen, sha384, x25519KeyGen,
+} from '../common/pqc-provider.mjs';
+import {
+    KEY_ROLES, LP, canonicalizeJson, decodePublicKeyBundle, encodePublicKeyBundle,
+    signBundleDetached, u32, verifyBundleDetached,
+} from '../common/pqc-envelope.mjs';
+
+import {
     deriveWalletFromMnemonic,
     signMessage,
     verifyMessage,
@@ -13,7 +22,7 @@ import {
 export const NOSTR_IDENTITY_VERSION = 1;
 export const DEFAULT_NOSTR_PURPOSE = 'cryptpad-private-sharing';
 export const NOSTR_INBOX_DIRECTORY_KIND = 'postfiat-nostr-inbox';
-export const NOSTR_INBOX_DIRECTORY_VERSION = 1;
+export const NOSTR_INBOX_DIRECTORY_VERSION = 2;
 export const NOSTR_INBOX_DIRECTORY_PROOF_VERSION = 1;
 export const NOSTR_PUBLIC_KEY_HEX_LENGTH = 64;
 
@@ -302,7 +311,7 @@ const buildDirectoryProofPayload = ({
     return payload;
 };
 
-export const buildNostrInboxDirectoryProofMessage = (record = {}) => [
+export const buildNostrInboxDirectoryProofMessage = (record = {}) => record.version === 2 ? walletBinding(record) : [
     `Post Fiat CryptPad Nostr Inbox Directory v${NOSTR_INBOX_DIRECTORY_PROOF_VERSION}`,
     stableStringify(buildDirectoryProofPayload(record)),
     'This signature authorizes this Nostr inbox for wallet-address document sharing.',
@@ -330,13 +339,14 @@ const normalizeNostrInboxDirectoryWalletProof = (proof) => {
 };
 
 export const buildNostrInboxDirectoryWalletProof = ({
-    mnemonic,
+    mnemonic, version, nostrPubkey, pqKeyId,
     walletAddress,
     publicKeyHex,
     relays,
     createdAt,
     origin,
 } = {}) => {
+    if (version === 2) { return signNostrWalletBinding(mnemonic, { walletAddress, nostrPubkey, pqKeyId }); }
     const message = buildNostrInboxDirectoryProofMessage({
         walletAddress,
         publicKeyHex,
@@ -356,7 +366,10 @@ export const buildNostrInboxDirectoryWalletProof = ({
     };
 };
 
-export const verifyNostrInboxDirectoryWalletProof = (record = {}) => {
+export const verifyNostrInboxDirectoryWalletProof = (record = {}, options = {}) => {
+    if (record.version === 2) {
+        try { checkWalletBinding(record, options); return true; } catch { return false; }
+    }
     let proof;
     try {
         proof = normalizeNostrInboxDirectoryWalletProof(record.walletProof);
@@ -379,7 +392,7 @@ export const verifyNostrInboxDirectoryWalletProof = (record = {}) => {
     }
 };
 
-export const buildNostrInboxDirectoryRecord = ({
+const buildClassicalDirectoryRecord = ({
     walletAddress,
     publicKeyHex,
     relays,
@@ -390,7 +403,7 @@ export const buildNostrInboxDirectoryRecord = ({
     assertWalletAddress(walletAddress);
     const record = {
         kind: NOSTR_INBOX_DIRECTORY_KIND,
-        version: NOSTR_INBOX_DIRECTORY_VERSION,
+        version: 1,
         walletAddress,
         publicKeyHex: normalizeNostrPublicKeyHex(publicKeyHex),
         relays: normalizeNostrRelayList(relays),
@@ -406,16 +419,25 @@ export const buildNostrInboxDirectoryRecord = ({
     return record;
 };
 
+export function buildNostrInboxDirectoryRecord(options = {}) {
+    if (options.pqKeys) { return buildNostrInboxDirectoryV2(options); }
+    if (options.version === 2) { return verifyDirectoryV2(options); }
+    return buildClassicalDirectoryRecord(options);
+}
+
 export const serializeNostrInboxDirectoryRecord = (record) =>
-    stableStringify(buildNostrInboxDirectoryRecord(record));
+    record.version === 2 ? canonicalizeJson(record) : stableStringify(buildNostrInboxDirectoryRecord(record));
 
 export const parseNostrInboxDirectoryRecord = (serialized, options = {}) => {
     const parsed = typeof serialized === 'string' ? JSON.parse(serialized) : serialized;
     if (!parsed || typeof parsed !== 'object') {
         throw new Error('INVALID_NOSTR_DIRECTORY_RECORD');
     }
+    if (parsed.version === 2) {
+        return verifyDirectoryV2(parsed, options);
+    }
     if (parsed.kind !== NOSTR_INBOX_DIRECTORY_KIND ||
-        parsed.version !== NOSTR_INBOX_DIRECTORY_VERSION) {
+        parsed.version !== 1) {
         throw new Error('UNSUPPORTED_NOSTR_DIRECTORY_RECORD');
     }
     const record = buildNostrInboxDirectoryRecord(parsed);
@@ -425,3 +447,252 @@ export const parseNostrInboxDirectoryRecord = (serialized, options = {}) => {
     }
     return record;
 };
+
+const DIRECTORY_CONTEXT = 'pftdocs-pqc-v1:nostr-directory';
+const ROTATION_CONTEXT = 'pftdocs-pqc-v1:nostr-key-rotation';
+const MAX_ROTATION_LINKS = 8;
+
+export function deriveNostrPqKeys({ nostrSigRoot, nostrKemRoot, kemEpoch, bundleSuite = 1 }) {
+    const epoch = u32(kemEpoch);
+    const derive = (root, label, suffix, length, keyGen) => {
+        if (!(root instanceof Uint8Array) || root.length !== 32) {
+            throw new TypeError('Nostr roots must be 32 bytes');
+        }
+        const seed = hkdfSha512({
+            ikm: root, salt: new Uint8Array(32),
+            info: concatBytes(LP('pftdocs-pqc-v1:nostr:' + label), suffix), len: length,
+        });
+        try { return keyGen(seed); } finally { seed.fill(0); }
+    };
+    const empty = new Uint8Array();
+    const kem = derive(nostrKemRoot, 'mlkem-seed', epoch, 64, mlKem1024KeyGen);
+    const sig = derive(nostrSigRoot, 'mldsa-seed', empty, 32, mlDsa87KeyGen);
+    const x = bundleSuite === 1 && derive(nostrKemRoot, 'x25519', epoch, 32, x25519KeyGen);
+    const ed = bundleSuite === 1 && derive(nostrSigRoot, 'ed25519', empty, 32, ed25519KeyGen);
+    const canonicalPublicKeyBundle = encodePublicKeyBundle({
+        keyRole: KEY_ROLES.NOSTR_SHARE, bundleSuite,
+        pkMlkem1024: kem.publicKey, pkMldsa87: sig.publicKey,
+        pkX25519: x?.publicKey, pkEd25519: ed?.publicKey,
+    });
+    const bundle = decodePublicKeyBundle(canonicalPublicKeyBundle);
+    return {
+        kemEpoch, bundleSuite, bundle, canonicalPublicKeyBundle, pqKeyId: bundle.keyIdStr,
+        skMlkem1024: kem.secretKey, skX25519: x?.secretKey,
+        skMldsa87: sig.secretKey, skEd25519: ed?.secretKey,
+    };
+}
+
+export function decodeNostrBundle(encoded) {
+    const bytes = typeof encoded === 'string' ? base64ToBytes(encoded) : encoded;
+    const bundle = decodePublicKeyBundle(bytes);
+    if (bundle.keyRole !== KEY_ROLES.NOSTR_SHARE) {
+        throw createPqcError('E_INVALID_NOSTR_KEY_ROLE');
+    }
+    return bundle;
+}
+
+export const nostrSigningFingerprint = (bundle) => bytesToBase64Url(sha384(concatBytes(
+    LP(bundle.pkMldsa87), LP(bundle.pkEd25519)
+)));
+
+function walletBinding({ walletAddress, nostrPubkey, pqKeyId }) {
+    return canonicalizeJson({ domain: DIRECTORY_CONTEXT, version: 2, walletAddress, nostrPubkey, pqKeyId });
+}
+
+export function signNostrWalletBinding(mnemonic, record) {
+    const { publicKey, signature, address } = signMessage(mnemonic, walletBinding(record));
+    if (address !== record.walletAddress) { throw new Error('NOSTR_DIRECTORY_WALLET_PROOF_ADDRESS_MISMATCH'); }
+    return { walletPublicKey: publicKey, signature };
+}
+
+function checkWalletBinding(record, options = {}) {
+    const proof = record.walletProof;
+    const verifier = options.verifyWalletProof ?? verifyMessage;
+    try {
+        if (proof?.signature && verifier({
+            message: walletBinding(record), signature: proof.signature,
+            publicKey: options.walletPublicKey ?? proof.walletPublicKey, address: record.walletAddress,
+        }) === true) { return; }
+    } catch { /* XRPL verification can throw on malformed input. */ }
+    throw new Error('INVALID_NOSTR_DIRECTORY_WALLET_PROOF');
+}
+
+const directoryMessage = (record) => {
+    const payload = { ...record };
+    delete payload.pqProof;
+    return textEncoder.encode(canonicalizeJson(payload));
+};
+
+function rotationMessage(previousIdBytes, next, kemEpoch) {
+    return concatBytes(LP(previousIdBytes), LP(next.keyIdBytes), u32(kemEpoch));
+}
+
+// Each certificate carries its verification key so a directory can be verified
+// in isolation. Trust is anchored separately against the local pin.
+export function buildNostrRotationCertificate(previousKeys, nextKeys) {
+    const previous = previousKeys.bundle;
+    const next = nextKeys.bundle;
+    return {
+        prevPqKeyId: previous.keyIdStr, previousBundle: bytesToBase64(previous.raw),
+        pqKeyId: next.keyIdStr, kemEpoch: nextKeys.kemEpoch,
+        rotationSig: bytesToBase64(signBundleDetached({
+            ...previousKeys, signerBundle: previous, ctx: ROTATION_CONTEXT,
+            message: rotationMessage(previous.keyIdBytes, next, nextKeys.kemEpoch),
+        })),
+    };
+}
+
+export function buildNostrInboxDirectoryV2({
+    mnemonic, walletAddress, nostrPubkey, relays, createdAt, pqKeys, walletProof, pin,
+    prevPqKeyId, previousBundle, rotationSig, rotationChain,
+}) {
+    const publicKeyHex = normalizeNostrPublicKeyHex(nostrPubkey);
+    const record = {
+        kind: NOSTR_INBOX_DIRECTORY_KIND, version: NOSTR_INBOX_DIRECTORY_VERSION, walletAddress,
+        nostrPubkey: publicKeyHex, publicKeyHex, pqKeyId: pqKeys.bundle.keyIdStr,
+        bundleSuite: pqKeys.bundle.bundleSuite, kemEpoch: pqKeys.kemEpoch,
+        canonicalPublicKeyBundle: bytesToBase64(pqKeys.bundle.raw),
+        relays: normalizeNostrRelayList(relays), createdAt: normalizeCreatedAt(createdAt),
+    };
+    for (const [key, value] of Object.entries({ prevPqKeyId, previousBundle, rotationSig, rotationChain })) {
+        if (value !== undefined) { record[key] = value; }
+    }
+    record.walletProof = walletProof ?? signNostrWalletBinding(mnemonic, record);
+    record.pqProof = bytesToBase64(signBundleDetached({
+        ...pqKeys, signerBundle: pqKeys.bundle, ctx: DIRECTORY_CONTEXT, message: directoryMessage(record),
+    }));
+    return verifyDirectoryV2(record, { pin });
+}
+
+function verifyRotations(record, current, pin) {
+    const chain = record.rotationChain ?? [];
+    const mismatch = () => createPqcError('E_PINNED_PQ_KEY_MISMATCH');
+    const anchoredKeys = new Set();
+    const verifyLink = (link, next, previous, previousIdBytes) => {
+        if (next.keyIdStr !== link.pqKeyId || !verifyBundleDetached({
+            signerBundle: previous, ctx: ROTATION_CONTEXT, signature: base64ToBytes(link.rotationSig),
+            message: rotationMessage(previousIdBytes, next, link.kemEpoch),
+        })) { throw mismatch(); }
+        anchoredKeys.add(nostrSigningFingerprint(previous));
+    };
+    try {
+        let next = current;
+        let epoch = record.kemEpoch;
+        for (let i = chain.length - 1; i >= 0; i--) {
+            const link = chain[i];
+            if (link.kemEpoch > epoch || (i === chain.length - 1 && link.kemEpoch !== epoch)) {
+                throw mismatch();
+            }
+            const previous = decodeNostrBundle(link.previousBundle);
+            if (previous.keyIdStr !== link.prevPqKeyId) { throw mismatch(); }
+            verifyLink(link, next, previous, previous.keyIdBytes);
+            next = previous;
+            epoch = link.kemEpoch;
+        }
+        if (record.rotationSig !== undefined || record.prevPqKeyId !== undefined || record.previousBundle !== undefined) {
+            const last = chain[chain.length - 1];
+            const embedded = record.previousBundle ?? last?.previousBundle;
+            const previousBytes = base64UrlToBytes(record.prevPqKeyId);
+            if (previousBytes.length !== 48 || (last && record.prevPqKeyId !== last.prevPqKeyId)) { throw mismatch(); }
+            // A bare signature may refer to a KEM epoch this device skipped.
+            // Verify it under the pinned signing key while signing the actual wire IDs.
+            const history = pin?.verifiedHistory ?? [];
+            const historical = history.find(entry => entry.pqKeyId === record.prevPqKeyId);
+            const lastSigner = pin?.pinnedPqKeyId === record.pqKeyId ? history.at(-1) : undefined;
+            const previous = decodeNostrBundle(embedded ?? historical?.bundle ?? lastSigner?.bundle ?? pin?.pinnedBundle);
+            if (embedded && previous.keyIdStr !== record.prevPqKeyId) { throw mismatch(); }
+            verifyLink(record, current, previous, previousBytes);
+        }
+    } catch {
+        throw mismatch();
+    }
+    return anchoredKeys;
+}
+
+function verifyDirectoryV2(record, options = {}) {
+    assertWalletAddress(record.walletAddress);
+    if (record.rotationChain !== undefined &&
+        (!Array.isArray(record.rotationChain) || record.rotationChain.length > MAX_ROTATION_LINKS)) {
+        throw createPqcError('E_PINNED_PQ_KEY_MISMATCH');
+    }
+    const bundle = decodeNostrBundle(record.canonicalPublicKeyBundle);
+    if ((record.kind !== undefined && record.kind !== NOSTR_INBOX_DIRECTORY_KIND) ||
+        normalizeNostrPublicKeyHex(record.nostrPubkey) !== record.nostrPubkey ||
+        (record.publicKeyHex !== undefined && record.publicKeyHex !== record.nostrPubkey) ||
+        bundle.keyIdStr !== record.pqKeyId || bundle.bundleSuite !== record.bundleSuite ||
+        !Array.isArray(record.relays) || !record.createdAt || !Number.isFinite(Date.parse(record.createdAt))) {
+        throw createPqcError('E_INVALID_NOSTR_DIRECTORY');
+    }
+    u32(record.kemEpoch);
+    normalizeNostrRelayList(record.relays);
+    const pin = options.pin;
+    const fingerprint = nostrSigningFingerprint(bundle);
+    let verifier = bundle;
+    if (pin) {
+        const pinned = decodeNostrBundle(pin.pinnedBundle);
+        u32(pin.pinnedKemEpoch);
+        if (pin.walletAddress !== record.walletAddress || pin.pinnedPqKeyId !== pinned.keyIdStr ||
+            pin.pinnedSuite !== pinned.bundleSuite || pin.pinnedSigningKeyFingerprint !== nostrSigningFingerprint(pinned) ||
+            record.kemEpoch < pin.pinnedKemEpoch ||
+            (record.kemEpoch === pin.pinnedKemEpoch && pin.pinnedPqKeyId !== record.pqKeyId &&
+                pin.pinnedSigningKeyFingerprint === fingerprint)) {
+            throw createPqcError('E_PINNED_PQ_KEY_MISMATCH');
+        }
+        if (fingerprint === pin.pinnedSigningKeyFingerprint) { verifier = pinned; }
+    }
+    let directoryValid = false;
+    try {
+        directoryValid = verifyBundleDetached({
+            signerBundle: verifier, message: directoryMessage(record),
+            ctx: DIRECTORY_CONTEXT, signature: base64ToBytes(record.pqProof),
+        });
+    } catch { /* Invalid base64 is an invalid directory proof. */ }
+    if (!directoryValid) { throw createPqcError('E_INVALID_NOSTR_DIRECTORY_PQ_PROOF'); }
+    checkWalletBinding(record, options);
+    const anchors = verifyRotations(record, bundle, pin);
+    if (pin && fingerprint !== pin.pinnedSigningKeyFingerprint && !anchors.has(pin.pinnedSigningKeyFingerprint)) {
+        throw createPqcError('E_PINNED_PQ_KEY_MISMATCH');
+    }
+    return record;
+}
+
+export function advanceNostrDirectoryPin(pin, record) {
+    if (record?.version !== 2) {
+        throw createPqcError('E_PINNED_PQ_KEY_MISSING');
+    }
+    verifyDirectoryV2(record, { pin });
+    if (pin?.pinnedPqKeyId === record.pqKeyId && pin.pinnedKemEpoch === record.kemEpoch) { return pin; }
+    return makePin(pin, record);
+}
+
+function makePin(pin, record) {
+    return {
+        walletAddress: record.walletAddress, pinnedPqKeyId: record.pqKeyId,
+        pinnedBundle: record.canonicalPublicKeyBundle, pinnedSuite: record.bundleSuite,
+        pinnedKemEpoch: record.kemEpoch,
+        pinnedSigningKeyFingerprint: nostrSigningFingerprint(decodeNostrBundle(record.canonicalPublicKeyBundle)),
+        pinnedAt: pin?.pinnedAt ?? new Date().toISOString(),
+        verifiedHistory: pin ? [...pin.verifiedHistory.slice(-7), {
+            pqKeyId: pin.pinnedPqKeyId, bundle: pin.pinnedBundle, kemEpoch: pin.pinnedKemEpoch,
+        }] : [],
+    };
+}
+
+
+// Only used after openMailboxEnvelope has authenticated the embedded signing
+// key, body and recipient. The XRPL proof binds the transport author and wallet
+// to that key on first contact, including when directory relays are offline.
+export function verifyNostrSenderBootstrap(envelope, nostrPubkey) {
+    const { senderBinding, senderBundle, senderKeyId, payload } = envelope;
+    if (!senderBinding) { return; }
+    const { walletProof, kemEpoch } = senderBinding;
+    const record = {
+        walletAddress: payload.sharedByWallet, nostrPubkey, pqKeyId: senderKeyId,
+        canonicalPublicKeyBundle: bytesToBase64(senderBundle.raw),
+        bundleSuite: senderBundle.bundleSuite, kemEpoch, walletProof,
+    };
+    assertWalletAddress(record.walletAddress);
+    u32(kemEpoch);
+    checkWalletBinding(record);
+    return makePin(null, record);
+}

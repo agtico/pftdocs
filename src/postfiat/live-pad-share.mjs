@@ -2,12 +2,19 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+    DEFAULT_MAILBOX_RETENTION_MS, createReplayCache, openMailboxEnvelope, sealMailboxEnvelope, validateReplayAndAge,
+} from '../common/pqc-envelope.mjs';
+import { base64ToBytes, bytesToBase64, createPqcError } from '../common/pqc-provider.mjs';
+import { decodeNostrBundle } from './nostr-identity.mjs';
+
 export const LIVE_PAD_SHARE_KIND = 'cryptpad-live-pad';
 export const LIVE_PAD_SHARE_VERSION = 1;
 export const LIVE_PAD_SHARE_CONTENT_TYPE = 'application/vnd.postfiat.cryptpad-live-pad+json;version=1';
 export const LIVE_PAD_SHARE_MODES = Object.freeze(['edit', 'view']);
-export const PRIVATE_SHARE_ENVELOPE_VERSION = 1;
-export const PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE = 'application/vnd.postfiat.cryptpad-private-share-envelope+json;version=1';
+export const PRIVATE_SHARE_ENVELOPE_VERSION = 2;
+export const CLASSICAL_PRIVATE_SHARE_CONTENT_TYPE = 'application/vnd.postfiat.cryptpad-private-share-envelope+json;version=1';
+export const PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE = 'application/vnd.postfiat.cryptpad-private-share-envelope+json;version=2';
 export const PRIVATE_SHARE_TRANSPORTS = Object.freeze(['nostr']);
 export const PFTL_CONTENT_ENVELOPE_VERSION = 1;
 
@@ -128,50 +135,104 @@ export const parseLivePadSharePayload = (serialized) => {
     return buildLivePadSharePayload(parsed);
 };
 
-export const buildPrivateShareEnvelope = (payload, options = {}) => ({
-    envelopeVersion: PRIVATE_SHARE_ENVELOPE_VERSION,
-    envelopeContentType: PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE,
-    transport: normalizeTransport(options.transport),
-    contentType: LIVE_PAD_SHARE_CONTENT_TYPE,
-    plaintext: serializeLivePadSharePayload(payload),
-    createdAt: normalizeCreatedAt(options.createdAt),
-});
+const replayCaches = new Map();
 
-export const parsePrivateShareEnvelope = (serialized) => {
-    const parsed = typeof serialized === 'string' ? JSON.parse(serialized) : serialized;
-    if (!parsed || typeof parsed !== 'object') {
-        throw new Error('INVALID_PRIVATE_SHARE_ENVELOPE');
+export function requireClassicalAcknowledgment(options) {
+    if (options.contact?.pinnedPqKeyId || options.pin?.pinnedPqKeyId || options.recipientBundle) {
+        throw createPqcError('E_PINNED_PQ_KEY_MISSING');
     }
-    if (parsed.envelopeVersion !== PRIVATE_SHARE_ENVELOPE_VERSION ||
-        parsed.envelopeContentType !== PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE) {
+    if (options.senderPqKeys?.bundleSuite === 2 || options.profile === 'strict-cnsa2' ||
+        (options.allowClassicalFallback !== true && options.classicalFallbackAcknowledged !== true)) {
+        throw createPqcError('E_CLASSICAL_FALLBACK_NOT_ALLOWED');
+    }
+}
+
+export function buildPrivateShareEnvelope(payload, options = {}) {
+    const transport = normalizeTransport(options.transport);
+    if (!options.recipientBundle) {
+        requireClassicalAcknowledgment(options);
+        return {
+            envelopeVersion: 1, envelopeContentType: CLASSICAL_PRIVATE_SHARE_CONTENT_TYPE,
+            transport, contentType: LIVE_PAD_SHARE_CONTENT_TYPE,
+            plaintext: serializeLivePadSharePayload(payload), createdAt: normalizeCreatedAt(options.createdAt),
+        };
+    }
+    const keys = options.senderPqKeys;
+    if (!keys) { throw createPqcError('E_NOSTR_PQ_KEYS_REQUIRED'); }
+    const body = buildLivePadSharePayload(payload);
+    if (options.senderBinding) { body.senderBinding = options.senderBinding; }
+    const sealed = sealMailboxEnvelope({
+        recipientBundle: decodeNostrBundle(options.recipientBundle.raw ?? options.recipientBundle),
+        senderBundle: decodeNostrBundle(keys.canonicalPublicKeyBundle),
+        senderSkMldsa87: keys.skMldsa87, senderSkEd25519: keys.skEd25519,
+        envelopeSuite: keys.bundleSuite === 2 ? 2 : undefined,
+        msgType: LIVE_PAD_SHARE_KIND, body,
+        sentAt: options.sentAt, includeSenderBundle: options.includeSenderBundle ?? true,
+    });
+    return {
+        envelopeVersion: PRIVATE_SHARE_ENVELOPE_VERSION, envelopeContentType: PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE,
+        transport, ciphertext: bytesToBase64(sealed.frame),
+    };
+}
+
+function readEnvelopeHeader(serialized) {
+    const record = typeof serialized === 'string' ? JSON.parse(serialized) : serialized;
+    if (!record || typeof record !== 'object') { throw new Error('INVALID_PRIVATE_SHARE_ENVELOPE'); }
+    const { envelopeVersion, envelopeContentType } = record;
+    const transport = normalizeTransport(record.transport);
+    if (envelopeVersion === 2 && envelopeContentType === PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE) {
+        if (typeof record.ciphertext !== 'string' || !record.ciphertext) {
+            throw new Error('INVALID_PRIVATE_SHARE_ENVELOPE');
+        }
+        return { envelopeVersion, envelopeContentType, transport, ciphertext: record.ciphertext };
+    }
+    if (envelopeVersion !== 1 || envelopeContentType !== CLASSICAL_PRIVATE_SHARE_CONTENT_TYPE) {
         throw new Error('UNSUPPORTED_PRIVATE_SHARE_ENVELOPE');
     }
-    const envelope = {
-        envelopeVersion: PRIVATE_SHARE_ENVELOPE_VERSION,
-        envelopeContentType: PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE,
-        transport: normalizeTransport(parsed.transport),
-        contentType: parsed.contentType,
-        plaintext: String(parsed.plaintext || ''),
-        createdAt: normalizeCreatedAt(parsed.createdAt),
+    if (record.contentType !== LIVE_PAD_SHARE_CONTENT_TYPE) { throw new Error('UNSUPPORTED_PRIVATE_SHARE_CONTENT_TYPE'); }
+    return {
+        envelopeVersion, envelopeContentType, transport, contentType: record.contentType,
+        plaintext: String(record.plaintext || ''), createdAt: normalizeCreatedAt(record.createdAt),
     };
-    if (envelope.contentType !== LIVE_PAD_SHARE_CONTENT_TYPE) {
-        throw new Error('UNSUPPORTED_PRIVATE_SHARE_CONTENT_TYPE');
-    }
-    envelope.payload = parseLivePadSharePayload(envelope.plaintext);
-    return envelope;
-};
+}
 
-export const serializePrivateShareEnvelope = (envelope) => {
-    const parsed = parsePrivateShareEnvelope(envelope);
-    return stableStringify({
-        envelopeVersion: parsed.envelopeVersion,
-        envelopeContentType: parsed.envelopeContentType,
-        transport: parsed.transport,
-        contentType: parsed.contentType,
-        plaintext: parsed.plaintext,
-        createdAt: parsed.createdAt,
+export function parsePrivateShareEnvelope(serialized, options = {}) {
+    const envelope = readEnvelopeHeader(serialized);
+    if (envelope.envelopeVersion === 1) {
+        return { ...envelope, classical: true, payload: parseLivePadSharePayload(envelope.plaintext) };
+    }
+    const keys = options.recipientPqKeys;
+    if (!keys) { throw createPqcError('E_NOSTR_PQ_KEYS_REQUIRED'); }
+    const opened = openMailboxEnvelope({
+        frame: base64ToBytes(envelope.ciphertext), recipientBundle: decodeNostrBundle(keys.canonicalPublicKeyBundle),
+        recipientSkMlkem1024: keys.skMlkem1024, recipientSkX25519: keys.skX25519,
+        pinnedSenderBundle: options.pinnedSenderBundle, resolveSenderBundle: options.resolveSenderBundle,
+        skipReplayCheck: true,
     });
-};
+    if (opened.payload.msgType !== LIVE_PAD_SHARE_KIND) { throw new Error('UNSUPPORTED_PRIVATE_SHARE_CONTENT_TYPE'); }
+    decodeNostrBundle(opened.senderBundle.raw);
+    const payload = parseLivePadSharePayload(opened.payload.body);
+    let replayStore = options.replayStore;
+    if (!replayStore) {
+        const recipient = options.recipientWalletAddress ?? keys.pqKeyId;
+        if (!replayCaches.has(recipient)) { replayCaches.set(recipient, createReplayCache()); }
+        replayStore = replayCaches.get(recipient);
+    }
+    const nowMs = options.nowMs ?? Date.now();
+    replayStore.prune?.(nowMs - DEFAULT_MAILBOX_RETENTION_MS);
+    const { delayed } = validateReplayAndAge({
+        ...opened.payload, replayStore, nowMs, retentionWindowMs: DEFAULT_MAILBOX_RETENTION_MS,
+        delayedThresholdMs: 7 * 86400000, maxClockSkewMs: 15 * 60000,
+    });
+    return {
+        ...envelope, classical: false, delayed, senderKeyId: opened.senderKeyId,
+        senderBundle: opened.senderBundle, senderBinding: opened.payload.body.senderBinding,
+        msgId: opened.payload.msgId, sentAt: opened.payload.sentAt,
+        payload,
+    };
+}
+
+export const serializePrivateShareEnvelope = (envelope) => stableStringify(readEnvelopeHeader(envelope));
 
 export const buildPftlContentEnvelope = (payload) => ({
     envelopeVersion: PFTL_CONTENT_ENVELOPE_VERSION,

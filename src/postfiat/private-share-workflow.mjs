@@ -2,10 +2,14 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { createPqcError, bytesToBase64, bytesToBase64Url, sha384, utf8ToBytes } from '../common/pqc-provider.mjs';
+import { createReplayCache, DEFAULT_MAILBOX_RETENTION_MS } from '../common/pqc-envelope.mjs';
 import {
-    buildLivePadSharePayload,
+    buildLivePadSharePayload, requireClassicalAcknowledgment,
 } from './live-pad-share.mjs';
 import {
+    advanceNostrDirectoryPin, buildNostrInboxDirectoryV2, decodeNostrBundle,
+    nostrSigningFingerprint, NOSTR_INBOX_DIRECTORY_KIND, signNostrWalletBinding, verifyNostrSenderBootstrap,
     buildNostrInboxDirectoryRecord,
     buildNostrInboxDirectoryWalletProof,
     deriveNostrIdentityFromMnemonic,
@@ -20,7 +24,7 @@ import {
     buildNostrPrivateDirectMessageGiftWrap,
     signNostrEvent,
     unwrapNostrPrivateDirectMessageGiftWrap,
-    unwrapPrivateShareGiftWrap,
+    openPrivateShareRumor,
     verifyNostrEvent,
 } from './nostr-private-share.mjs';
 import {
@@ -28,6 +32,8 @@ import {
     fetchGiftWrapsFromRelays,
     publishNostrEventToRelays,
 } from './nostr-relay-client.mjs';
+
+export { deriveNostrPqKeys, buildNostrRotationCertificate } from './nostr-identity.mjs';
 
 export const NOSTR_KIND_POSTFIAT_DIRECTORY = 30078;
 export const POSTFIAT_NOSTR_DIRECTORY_D_TAG_PREFIX = 'postfiat:cryptpad:nostr-inbox:v1';
@@ -69,7 +75,7 @@ export const normalizePrivateShareRecipient = (record) => {
         }
         return { publicKeyHex: text };
     })() : record;
-    if (parsed?.kind) {
+    if (parsed?.kind || parsed?.version !== undefined) {
         return parseNostrInboxDirectoryRecord(parsed);
     }
     if (parsed?.walletAddress && (parsed.publicKeyHex || parsed.pubkey)) {
@@ -77,6 +83,7 @@ export const normalizePrivateShareRecipient = (record) => {
             throw new Error('INVALID_WALLET_ADDRESS');
         }
         return {
+            ...(parsed.pinnedPqKeyId ? parsed : {}),
             walletAddress: parsed.walletAddress,
             publicKeyHex: normalizeNostrPublicKeyHex(parsed.publicKeyHex || parsed.pubkey),
             relays: normalizeNostrRelayList(parsed.relays || []),
@@ -97,16 +104,17 @@ export const buildNostrInboxDirectoryFilter = ({ walletAddress, limit } = {}) =>
     limit: Number.isInteger(limit) && limit > 0 ? limit : 10,
 });
 
-export const parseNostrInboxDirectoryEvent = (event) => {
+export const parseNostrInboxDirectoryEvent = (event, options = {}) => {
     if (!event || event.kind !== NOSTR_KIND_POSTFIAT_DIRECTORY ||
             !verifyNostrEvent(event)) {
         throw new Error('INVALID_POSTFIAT_NOSTR_DIRECTORY_EVENT');
     }
-    const directory = parseNostrInboxDirectoryRecord(event.content);
-    if (event.pubkey !== directory.publicKeyHex) {
+    const directory = parseNostrInboxDirectoryRecord(event.content, options);
+    if (event.pubkey !== (directory.nostrPubkey ?? directory.publicKeyHex)) {
         throw new Error('POSTFIAT_NOSTR_DIRECTORY_PUBKEY_MISMATCH');
     }
-    if (!getTagValues(event, 'd').includes(buildNostrInboxDirectoryDTag(directory.walletAddress))) {
+    const expectedTag = directory.version === 2 ? NOSTR_INBOX_DIRECTORY_KIND : buildNostrInboxDirectoryDTag(directory.walletAddress);
+    if (getTagValues(event, 'd')[0] !== expectedTag) {
         throw new Error('POSTFIAT_NOSTR_DIRECTORY_WALLET_MISMATCH');
     }
     return {
@@ -114,6 +122,29 @@ export const parseNostrInboxDirectoryEvent = (event) => {
         directory,
     };
 };
+
+function buildOwnDirectoryRecord({ mnemonic, identity, relays, createdAt, origin, pqKeys, ...rotation }) {
+    if (pqKeys) {
+        return buildNostrInboxDirectoryV2({
+            mnemonic, walletAddress: identity.walletAddress, nostrPubkey: identity.publicKeyHex,
+            pqKeys, relays, createdAt, ...rotation,
+        });
+    }
+    const directoryBase = buildNostrInboxDirectoryRecord({
+        walletAddress: identity.walletAddress,
+        publicKeyHex: identity.publicKeyHex,
+        relays,
+        createdAt,
+        origin,
+    });
+    return buildNostrInboxDirectoryRecord({
+        ...directoryBase,
+        walletProof: buildNostrInboxDirectoryWalletProof({
+            mnemonic,
+            ...directoryBase,
+        }),
+    });
+}
 
 export const buildSignedNostrInboxDirectoryEvent = async ({
     mnemonic,
@@ -123,6 +154,7 @@ export const buildSignedNostrInboxDirectoryEvent = async ({
     origin,
     createdAt,
     eventCreatedAt,
+    ...pqOptions
 } = {}) => {
     const identity = await deriveNostrIdentityFromMnemonic(mnemonic, { origin });
     const relays = selectDirectoryRelays({
@@ -130,27 +162,14 @@ export const buildSignedNostrInboxDirectoryEvent = async ({
         postFiatConfig,
         fallbackRelays,
     });
-    const directoryBase = buildNostrInboxDirectoryRecord({
-        walletAddress: identity.walletAddress,
-        publicKeyHex: identity.publicKeyHex,
-        relays,
-        createdAt,
-        origin,
-    });
-    const directory = buildNostrInboxDirectoryRecord({
-        ...directoryBase,
-        walletProof: buildNostrInboxDirectoryWalletProof({
-            mnemonic,
-            ...directoryBase,
-        }),
-    });
+    const directory = buildOwnDirectoryRecord({ mnemonic, identity, relays, createdAt, origin, ...pqOptions });
     const event = signNostrEvent({
         kind: NOSTR_KIND_POSTFIAT_DIRECTORY,
         created_at: eventCreatedAt || nowSeconds(),
         tags: [
-            ['d', buildNostrInboxDirectoryDTag(directory.walletAddress)],
-            ['wallet', directory.walletAddress],
-            ['postfiat', POSTFIAT_NOSTR_DIRECTORY_TAG, POSTFIAT_NOSTR_DIRECTORY_TAG_VERSION],
+            ['d', directory.version === 2 ? NOSTR_INBOX_DIRECTORY_KIND : buildNostrInboxDirectoryDTag(directory.walletAddress)],
+            ...(directory.version === 2 ? [['w', directory.walletAddress]] : [['wallet', directory.walletAddress]]),
+            ['postfiat', POSTFIAT_NOSTR_DIRECTORY_TAG, String(directory.version)],
         ],
         content: serializeNostrInboxDirectoryRecord(directory),
     }, identity.privateKeyHex);
@@ -187,6 +206,7 @@ export const fetchNostrInboxDirectories = async ({
     WebSocketImpl,
     timeoutMs,
     limit,
+    pin,
 } = {}) => {
     const relays = selectDirectoryRelays({
         relayUrls,
@@ -195,7 +215,10 @@ export const fetchNostrInboxDirectories = async ({
     });
     const fetched = await fetchNostrEventsFromRelays({
         relayUrls: relays,
-        filters: [buildNostrInboxDirectoryFilter({ walletAddress, limit })],
+        filters: [
+            buildNostrInboxDirectoryFilter({ walletAddress, limit }),
+            { kinds: [NOSTR_KIND_POSTFIAT_DIRECTORY], '#d': [NOSTR_INBOX_DIRECTORY_KIND], '#w': [walletAddress], limit: limit || 10 },
+        ],
         WebSocketImpl,
         timeoutMs,
     });
@@ -203,8 +226,8 @@ export const fetchNostrInboxDirectories = async ({
     const failures = [];
     fetched.events.forEach((event) => {
         try {
-            const parsed = parseNostrInboxDirectoryEvent(event);
-            directories.push(parsed);
+            const parsed = parseNostrInboxDirectoryEvent(event, { pin });
+            if (parsed.directory.walletAddress === walletAddress) { directories.push(parsed); }
         } catch (err) {
             failures.push({
                 eventId: event?.id,
@@ -212,7 +235,8 @@ export const fetchNostrInboxDirectories = async ({
             });
         }
     });
-    directories.sort((a, b) => b.event.created_at - a.event.created_at);
+    directories.sort((a, b) => b.directory.version - a.directory.version ||
+        (b.directory.kemEpoch ?? 0) - (a.directory.kemEpoch ?? 0) || b.event.created_at - a.event.created_at);
     return {
         walletAddress,
         relays,
@@ -222,31 +246,134 @@ export const fetchNostrInboxDirectories = async ({
     };
 };
 
-export const resolvePrivateShareRecipient = async (record, options = {}) => {
-    const normalized = normalizePrivateShareRecipient(record);
-    if (normalized.publicKeyHex) {
-        return normalized;
+// Both pin comparison and replay insertion must be atomic across browser tabs.
+const memoryRecords = new Map();
+let database;
+function openLocalRecords() {
+    if (!database) {
+        database = new Promise((resolve, reject) => {
+            const request = indexedDB.open('postfiat-nostr-private-share-v2', 1);
+            request.onupgradeneeded = () => {
+                request.result.createObjectStore('records').createIndex('expiry', 'expiresAt');
+            };
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        }).catch((err) => { database = undefined; throw err; });
     }
-    if (!normalized.walletAddress) {
-        throw new Error('INVALID_POSTFIAT_RECIPIENT');
-    }
-    const resolved = await fetchNostrInboxDirectories({
-        walletAddress: normalized.walletAddress,
-        relayUrls: options.directoryRelays || options.relayUrls,
-        postFiatConfig: options.postFiatConfig,
-        fallbackRelays: options.fallbackRelays,
-        WebSocketImpl: options.WebSocketImpl,
-        timeoutMs: options.timeoutMs,
-        limit: options.directoryLimit,
-    });
-    if (!resolved.directories.length) {
-        if (resolved.failures.some((failure) =>
-                failure.error === 'INVALID_NOSTR_DIRECTORY_WALLET_PROOF')) {
-            throw new Error('POSTFIAT_RECIPIENT_DIRECTORY_INVALID');
+    return database;
+}
+
+// update() runs synchronously against one snapshot. All changes become
+// visible together, or none do if verification, storage or the transaction fails.
+async function localRecords(keys, update, pruneBefore) {
+    if (!globalThis.indexedDB) {
+        const values = keys.map(key => memoryRecords.get(key));
+        if (!update) { return values; }
+        const next = update(values);
+        keys.forEach((key, i) => {
+            if (next[i] !== values[i]) { memoryRecords.set(key, next[i]); }
+        });
+        if (pruneBefore !== undefined) {
+            for (const [key, value] of memoryRecords) {
+                if (value.expiresAt < pruneBefore) { memoryRecords.delete(key); }
+            }
         }
-        throw new Error('POSTFIAT_RECIPIENT_DIRECTORY_NOT_FOUND');
+        return next;
     }
-    return resolved.directories[0].directory;
+    const db = await openLocalRecords();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('records', update ? 'readwrite' : 'readonly');
+        const records = tx.objectStore('records');
+        let result;
+        let cause;
+        const reads = keys.map(key => records.get(key));
+        // IndexedDB serves requests in queue order within the transaction.
+        reads.at(-1).onsuccess = () => {
+            try {
+                const values = reads.map(read => read.result);
+                result = update ? update(values) : values;
+                keys.forEach((key, i) => {
+                    if (result[i] !== values[i]) { records.put(result[i], key); }
+                });
+                if (pruneBefore !== undefined) {
+                    const expired = records.index('expiry').openKeyCursor(IDBKeyRange.upperBound(pruneBefore, true));
+                    expired.onsuccess = () => {
+                        if (!expired.result) { return; }
+                        records.delete(expired.result.primaryKey);
+                        expired.result.continue();
+                    };
+                }
+            } catch (err) { cause = err; tx.abort(); }
+        };
+        tx.onabort = () => reject(cause ?? tx.error);
+        tx.oncomplete = () => resolve(result);
+    });
+}
+
+async function contactPinRecord(wallet, update, store) {
+    if (store) {
+        const previous = store.get(wallet);
+        if (!update) { return previous; }
+        const next = update(previous);
+        if (next !== previous) { store.set(wallet, next); }
+        return next;
+    }
+    const [pin] = await localRecords([wallet], update && (([previous]) => [update(previous)]));
+    return pin;
+}
+
+export function pinNostrInboxDirectory(directory, contactPin, store) {
+    return contactPinRecord(directory.walletAddress, (current) => {
+        if (contactPin && current && current.pinnedPqKeyId !== contactPin.pinnedPqKeyId &&
+            !current.verifiedHistory.some(entry => entry.pqKeyId === contactPin.pinnedPqKeyId)) {
+            advanceNostrDirectoryPin(contactPin, directory);
+        }
+        return advanceNostrDirectoryPin(current ?? contactPin, directory);
+    }, store);
+}
+
+export const resolvePrivateShareRecipient = async (record, options = {}) => {
+    // A saved contact is a hint for lookup. A verified directory is the authority.
+    const input = typeof record === 'string' ? record.trim() : record;
+    const hint = typeof input === 'string' && input.startsWith('{') ? JSON.parse(input) : input;
+    const contact = options.contact ?? (hint?.pinnedPqKeyId && !hint.version ? hint : undefined);
+    const wallet = contact?.walletAddress ?? hint?.walletAddress ?? (isWalletAddress(hint) ? hint : undefined);
+    const storedPin = wallet && await contactPinRecord(wallet, undefined, options.pinStore);
+    const contactPin = contact?.pinnedPqKeyId ? contact : undefined;
+    const pin = storedPin ?? contactPin;
+    if (pin && (!hint || hint.version === 1 || (typeof hint === 'object' && !hint.walletAddress))) {
+        throw createPqcError('E_PINNED_PQ_KEY_MISSING');
+    }
+    let directory = hint?.version === 2 ? hint : normalizePrivateShareRecipient(hint);
+    if (wallet && directory.walletAddress !== wallet) { throw createPqcError('E_PINNED_PQ_KEY_MISMATCH'); }
+    const direct = directory.publicKeyHex && !directory.version ? directory : undefined;
+    const lookupRelays = selectDirectoryRelays({
+        ...options, relayUrls: options.directoryRelays ?? options.relayUrls,
+        fallbackRelays: options.fallbackRelays ?? directory.relays,
+    });
+    const needsLookup = wallet && !directory.version &&
+        (!direct || pin || (options.discoverDirectory && lookupRelays.length));
+    if (needsLookup) {
+        if (pin && !lookupRelays.length) { throw createPqcError('E_PINNED_PQ_KEY_MISSING'); }
+        const resolved = await fetchNostrInboxDirectories({
+            ...options, walletAddress: wallet, relayUrls: lookupRelays,
+            limit: options.directoryLimit, pin,
+        });
+        directory = resolved.directories[0]?.directory;
+        if (!directory && !pin && !resolved.failures.length) { directory = direct; }
+        if (directory?.version !== 2 && resolved.failures.some((f) => f.error === 'E_PINNED_PQ_KEY_MISMATCH')) {
+            throw createPqcError('E_PINNED_PQ_KEY_MISMATCH');
+        }
+        if (!directory && !pin) {
+            throw new Error(resolved.failures.length ? 'POSTFIAT_RECIPIENT_DIRECTORY_INVALID' : 'POSTFIAT_RECIPIENT_DIRECTORY_NOT_FOUND');
+        }
+    }
+    if (directory?.version === 2) {
+        await pinNostrInboxDirectory(directory, contactPin, options.pinStore);
+    } else if (pin || (wallet && await contactPinRecord(wallet, undefined, options.pinStore))) {
+        throw createPqcError('E_PINNED_PQ_KEY_MISSING');
+    }
+    return directory;
 };
 
 export const selectPrivateShareRelays = ({
@@ -363,7 +490,7 @@ export const buildPeerChatMessage = async ({
     });
     const wrapped = buildNostrPrivateDirectMessageGiftWrap({
         senderPrivateKeyHex: senderIdentity.privateKeyHex,
-        recipientPublicKeyHex: directory.publicKeyHex,
+        recipientPublicKeyHex: directory.nostrPubkey ?? directory.publicKeyHex,
         recipientRelay: relays[0],
         tags: [
             ['postfiat', POSTFIAT_NOSTR_CHAT_TAG, POSTFIAT_NOSTR_CHAT_TAG_VERSION],
@@ -415,16 +542,18 @@ export const buildLivePadPrivateShare = async ({
     directoryLimit,
     WebSocketImpl,
     timeoutMs,
+    ...shareOptions
 } = {}) => {
     const senderIdentity = await deriveNostrIdentityFromMnemonic(senderMnemonic, { origin });
     const directory = await resolvePrivateShareRecipient(recipientDirectory, {
-        relayUrls: directoryRelays,
+        ...shareOptions, relayUrls: directoryRelays, discoverDirectory: true,
         postFiatConfig,
         fallbackRelays,
         WebSocketImpl,
         timeoutMs,
         directoryLimit,
     });
+    if (directory.version !== 2) { requireClassicalAcknowledgment(shareOptions); }
     const relays = selectPrivateShareRelays({
         recipientDirectory: directory,
         postFiatConfig,
@@ -439,9 +568,20 @@ export const buildLivePadPrivateShare = async ({
         createdAt,
         metadata,
     });
+    const senderKeys = shareOptions.senderPqKeys;
+    const senderBinding = directory.version === 2 && senderKeys && shareOptions.includeSenderBundle !== false ? {
+        kemEpoch: senderKeys.kemEpoch,
+        walletProof: signNostrWalletBinding(senderMnemonic, {
+            walletAddress: senderIdentity.walletAddress, nostrPubkey: senderIdentity.publicKeyHex, pqKeyId: senderKeys.pqKeyId,
+        }),
+    } : undefined;
     const wrapped = buildPrivateShareGiftWrap({
+        senderBinding, senderPqKeys: shareOptions.senderPqKeys, recipientBundle: directory.canonicalPublicKeyBundle,
+        includeSenderBundle: shareOptions.includeSenderBundle, sentAt: shareOptions.sentAt,
+        allowClassicalFallback: shareOptions.allowClassicalFallback,
+        classicalFallbackAcknowledged: shareOptions.classicalFallbackAcknowledged,
         senderPrivateKeyHex: senderIdentity.privateKeyHex,
-        recipientPublicKeyHex: directory.publicKeyHex,
+        recipientPublicKeyHex: directory.nostrPubkey ?? directory.publicKeyHex,
         recipientRelay: relays[0],
         payload,
         subject: title || payload.title,
@@ -472,6 +612,7 @@ export const buildOwnNostrInboxDirectory = async ({
     fallbackRelays,
     origin,
     createdAt,
+    ...pqOptions
 } = {}) => {
     const identity = await deriveNostrIdentityFromMnemonic(mnemonic, { origin });
     const relays = selectPrivateShareRelays({
@@ -479,20 +620,7 @@ export const buildOwnNostrInboxDirectory = async ({
         postFiatConfig,
         fallbackRelays,
     });
-    const directoryBase = buildNostrInboxDirectoryRecord({
-        walletAddress: identity.walletAddress,
-        publicKeyHex: identity.publicKeyHex,
-        relays,
-        createdAt,
-        origin,
-    });
-    return buildNostrInboxDirectoryRecord({
-        ...directoryBase,
-        walletProof: buildNostrInboxDirectoryWalletProof({
-            mnemonic,
-            ...directoryBase,
-        }),
-    });
+    return buildOwnDirectoryRecord({ mnemonic, identity, relays, createdAt, origin, ...pqOptions });
 };
 
 export const publishLivePadPrivateShare = async (options = {}) => {
@@ -523,16 +651,60 @@ export const publishPeerChatMessage = async (options = {}) => {
     };
 };
 
+async function openShareForIdentity(identity, giftWrap, options) {
+    const transport = unwrapNostrPrivateDirectMessageGiftWrap({
+        giftWrap, recipientPrivateKeyHex: identity.privateKeyHex,
+    });
+    const senderSlot = 'sender:' + identity.publicKeyHex + ':' + transport.senderPublicKeyHex;
+    const [known] = await localRecords([senderSlot]);
+    const contact = options.contact;
+    const pinnedSenderBundle = options.pinnedSenderBundle ?? (contact?.pinnedBundle && decodeNostrBundle(contact.pinnedBundle));
+    const opened = openPrivateShareRumor(transport, {
+        ...options, pinnedSenderBundle, recipientWalletAddress: identity.walletAddress,
+        resolveSenderBundle: options.resolveSenderBundle ?? ((_id, embedded) =>
+            embedded ?? (known && decodeNostrBundle(known.bundle))),
+        // Commit the durable replay marker only after authenticating the sender.
+        replayStore: createReplayCache(),
+    });
+    const { envelope } = opened;
+    if (envelope.classical) { return opened; }
+    const wallet = envelope.payload.sharedByWallet;
+    if (contact?.walletAddress && contact.walletAddress !== wallet) { throw createPqcError('E_PINNED_PQ_KEY_MISMATCH'); }
+    const bootstrap = verifyNostrSenderBootstrap(envelope, transport.senderPublicKeyHex);
+    const fingerprint = nostrSigningFingerprint(envelope.senderBundle);
+    const replayKey = 'replay:' + bytesToBase64Url(sha384(utf8ToBytes(JSON.stringify([
+        identity.walletAddress, envelope.senderKeyId, envelope.msgId,
+    ]))));
+    const now = options.nowMs ?? Date.now();
+    const keys = [replayKey, senderSlot];
+    if (wallet) { keys.push(wallet); }
+    const next = await localRecords(keys, ([replay, sender, walletPin]) => {
+        const suppliedPin = options.pinStore?.get(wallet);
+        const pin = walletPin ?? suppliedPin;
+        if ((suppliedPin && suppliedPin.pinnedSigningKeyFingerprint !== fingerprint) ||
+            (pin && pin.pinnedSigningKeyFingerprint !== fingerprint) ||
+            (sender && sender.fingerprint !== fingerprint && (!pin || sender.wallet !== wallet))) {
+            throw createPqcError('E_PINNED_PQ_KEY_MISMATCH');
+        }
+        if (replay && replay.expiresAt >= now) { throw createPqcError('E_REPLAY'); }
+        const senderRecord = sender?.keyId === envelope.senderKeyId ? sender : {
+            keyId: envelope.senderKeyId, bundle: bytesToBase64(envelope.senderBundle.raw), fingerprint, wallet,
+        };
+        const marker = { expiresAt: Date.parse(envelope.sentAt) + DEFAULT_MAILBOX_RETENTION_MS };
+        return [marker, senderRecord, pin ?? bootstrap];
+    }, now);
+    if (wallet && options.pinStore && next[2]) { options.pinStore.set(wallet, next[2]); }
+    return opened;
+}
+
 export const openLivePadPrivateShare = async ({
     recipientMnemonic,
     giftWrap,
     origin,
+    ...options
 } = {}) => {
     const recipientIdentity = await deriveNostrIdentityFromMnemonic(recipientMnemonic, { origin });
-    const opened = unwrapPrivateShareGiftWrap({
-        giftWrap,
-        recipientPrivateKeyHex: recipientIdentity.privateKeyHex,
-    });
+    const opened = await openShareForIdentity(recipientIdentity, giftWrap, options);
     return {
         recipient: {
             walletAddress: recipientIdentity.walletAddress,
@@ -574,6 +746,7 @@ export const fetchAndOpenLivePadPrivateShares = async ({
     until,
     limit,
     timeoutMs,
+    ...options
 } = {}) => {
     const recipientIdentity = await deriveNostrIdentityFromMnemonic(recipientMnemonic, { origin });
     const relays = normalizeNostrRelayList(
@@ -593,26 +766,23 @@ export const fetchAndOpenLivePadPrivateShares = async ({
     });
     const shares = [];
     const failures = [];
-    inbox.events.forEach((giftWrap) => {
+    for (const giftWrap of inbox.events) {
         try {
-            const opened = unwrapPrivateShareGiftWrap({
-                giftWrap,
-                recipientPrivateKeyHex: recipientIdentity.privateKeyHex,
-            });
+            const opened = await openShareForIdentity(recipientIdentity, giftWrap, options);
             shares.push({
                 ...opened,
                 payload: opened.envelope.payload,
             });
         } catch (err) {
             if (err?.message === 'NOT_PRIVATE_SHARE_MESSAGE') {
-                return;
+                continue;
             }
             failures.push({
                 eventId: giftWrap?.id,
                 error: err.message || String(err),
             });
         }
-    });
+    }
     return {
         recipient: {
             walletAddress: recipientIdentity.walletAddress,

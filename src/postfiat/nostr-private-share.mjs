@@ -15,7 +15,7 @@ import {
 } from '@noble/hashes/utils.js';
 
 import {
-    PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE,
+    requireClassicalAcknowledgment,
     buildPrivateShareEnvelope,
     parsePrivateShareEnvelope,
     serializePrivateShareEnvelope,
@@ -32,7 +32,7 @@ export const NOSTR_KIND_PRIVATE_DIRECT_MESSAGE = 14;
 export const NOSTR_KIND_SEAL = 13;
 export const NOSTR_KIND_GIFT_WRAP = 1059;
 export const POSTFIAT_PRIVATE_SHARE_TAG = 'cryptpad-private-share';
-export const POSTFIAT_PRIVATE_SHARE_TAG_VERSION = '1';
+export const POSTFIAT_PRIVATE_SHARE_TAG_VERSION = '2';
 export const TWO_DAYS_SECONDS = 172800;
 
 const textDecoder = new TextDecoder();
@@ -372,6 +372,12 @@ const pTag = (publicKeyHex, relay) => {
     return tag;
 };
 
+const privateShareTags = (envelope, subject) => [
+    ['subject', envelope.envelopeVersion === 1 && subject ? String(subject) : 'Post Fiat CryptPad share'],
+    ['postfiat', POSTFIAT_PRIVATE_SHARE_TAG, String(envelope.envelopeVersion)],
+    ['content-type', envelope.envelopeContentType],
+];
+
 export const buildPrivateShareRumor = ({
     senderPublicKeyHex,
     recipientPublicKeyHex,
@@ -383,12 +389,7 @@ export const buildPrivateShareRumor = ({
     pubkey: senderPublicKeyHex,
     createdAt,
     kind: NOSTR_KIND_PRIVATE_DIRECT_MESSAGE,
-    tags: [
-        pTag(recipientPublicKeyHex, recipientRelay),
-        ['subject', String(subject || 'Post Fiat CryptPad share')],
-        ['postfiat', POSTFIAT_PRIVATE_SHARE_TAG, POSTFIAT_PRIVATE_SHARE_TAG_VERSION],
-        ['content-type', PRIVATE_SHARE_ENVELOPE_CONTENT_TYPE],
-    ],
+    tags: [pTag(recipientPublicKeyHex, recipientRelay), ...privateShareTags(envelope, subject)],
     content: serializePrivateShareEnvelope(envelope),
 });
 
@@ -466,63 +467,15 @@ export const buildNostrPrivateDirectMessageGiftWrap = ({
     };
 };
 
-export const buildPrivateShareGiftWrap = ({
-    senderPrivateKeyHex,
-    recipientPublicKeyHex,
-    recipientRelay,
-    payload,
-    envelope,
-    subject,
-    currentTime,
-    rumorCreatedAt,
-    sealCreatedAt,
-    wrapCreatedAt,
-    sealNonce,
-    wrapNonce,
-    wrapperPrivateKeyHex,
-} = {}) => {
-    const senderPublicKeyHex = getNostrPublicKeyHex(senderPrivateKeyHex);
-    const wrapperSecret = wrapperPrivateKeyHex ||
-        bytesToHex(schnorr.utils.randomSecretKey());
-    const shareEnvelope = envelope || buildPrivateShareEnvelope(payload);
-    const current = currentTime || nowSeconds();
-    const rumor = buildPrivateShareRumor({
-        senderPublicKeyHex,
-        recipientPublicKeyHex,
-        recipientRelay,
-        envelope: shareEnvelope,
-        subject,
-        createdAt: rumorCreatedAt || randomPastTimestamp(current),
+export const buildPrivateShareGiftWrap = (options = {}) => {
+    const { envelope, payload, subject } = options;
+    if (envelope?.envelopeVersion === 1) { requireClassicalAcknowledgment(options); }
+    const shareEnvelope = envelope || buildPrivateShareEnvelope(payload, options);
+    return buildNostrPrivateDirectMessageGiftWrap({
+        ...options,
+        tags: privateShareTags(shareEnvelope, subject),
+        content: serializePrivateShareEnvelope(shareEnvelope),
     });
-    const seal = signNostrEvent({
-        kind: NOSTR_KIND_SEAL,
-        tags: [],
-        content: encryptNip44ToPublicKey({
-            plaintext: JSON.stringify(rumor),
-            senderPrivateKeyHex,
-            recipientPublicKeyHex,
-            nonce: sealNonce,
-        }),
-        created_at: sealCreatedAt || randomPastTimestamp(current),
-    }, senderPrivateKeyHex);
-    const giftWrap = signNostrEvent({
-        kind: NOSTR_KIND_GIFT_WRAP,
-        tags: [pTag(recipientPublicKeyHex, recipientRelay)],
-        content: encryptNip44ToPublicKey({
-            plaintext: JSON.stringify(seal),
-            senderPrivateKeyHex: wrapperSecret,
-            recipientPublicKeyHex,
-            nonce: wrapNonce,
-        }),
-        created_at: wrapCreatedAt || randomPastTimestamp(current),
-    }, wrapperSecret);
-
-    return {
-        rumor,
-        seal,
-        giftWrap,
-        relays: recipientRelay ? [String(recipientRelay)] : [],
-    };
 };
 
 export const unwrapNostrPrivateDirectMessageGiftWrap = ({
@@ -563,18 +516,25 @@ export const unwrapNostrPrivateDirectMessageGiftWrap = ({
     };
 };
 
-export const unwrapPrivateShareGiftWrap = (options = {}) => {
-    const opened = unwrapNostrPrivateDirectMessageGiftWrap(options);
-    const hasPrivateShareTag = (opened.rumor.tags || []).some((tag) =>
+export const openPrivateShareRumor = (opened, options = {}) => {
+    const privateShareTag = (opened.rumor.tags || []).find((tag) =>
         tag[0] === 'postfiat' &&
         tag[1] === POSTFIAT_PRIVATE_SHARE_TAG &&
-        tag[2] === POSTFIAT_PRIVATE_SHARE_TAG_VERSION
+        (tag[2] === '1' || tag[2] === POSTFIAT_PRIVATE_SHARE_TAG_VERSION)
     );
-    if (!hasPrivateShareTag) {
+    if (!privateShareTag) {
         throw new Error('NOT_PRIVATE_SHARE_MESSAGE');
     }
+    const record = JSON.parse(opened.rumor.content);
+    if (opened.rumor.kind !== NOSTR_KIND_PRIVATE_DIRECT_MESSAGE ||
+        String(record.envelopeVersion) !== privateShareTag[2]) {
+        throw new Error('INVALID_PRIVATE_SHARE_ENVELOPE');
+    }
+    const envelope = parsePrivateShareEnvelope(record, options);
     return {
-        ...opened,
-        envelope: parsePrivateShareEnvelope(opened.rumor.content),
+        ...opened, envelope, delayed: envelope.delayed, classical: envelope.classical,
     };
 };
+
+export const unwrapPrivateShareGiftWrap = (options = {}) =>
+    openPrivateShareRumor(unwrapNostrPrivateDirectMessageGiftWrap(options), options);

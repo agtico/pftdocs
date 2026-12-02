@@ -25,6 +25,7 @@ const RECIPIENT_PUBLIC_KEY = 'c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7ab
 const WRAPPER_PRIVATE_KEY = '0000000000000000000000000000000000000000000000000000000000000003';
 
 const makeGiftWrap = () => buildPrivateShareGiftWrap({
+    allowClassicalFallback: true,
     senderPrivateKeyHex: SENDER_PRIVATE_KEY,
     recipientPublicKeyHex: RECIPIENT_PUBLIC_KEY,
     wrapperPrivateKeyHex: WRAPPER_PRIVATE_KEY,
