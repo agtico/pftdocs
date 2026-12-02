@@ -9,6 +9,71 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
     const Msg = {};
     let Messages = {};
 
+    var _pqcRuntime = null;
+    var resolvePqcRuntime = function () {
+        if (_pqcRuntime) { return _pqcRuntime; }
+        if (typeof globalThis !== 'undefined') {
+            if (globalThis.PostFiatPqcMailbox) { return globalThis.PostFiatPqcMailbox; }
+            if (globalThis.PostFiatPqc && typeof globalThis.PostFiatPqc.createPqChatInvitation === 'function') {
+                return globalThis.PostFiatPqc;
+            }
+        }
+        return null;
+    };
+
+    Msg.setPqcRuntime = function (rt) {
+        _pqcRuntime = rt || null;
+        return Msg;
+    };
+    Msg.getPqcRuntime = function () {
+        return resolvePqcRuntime();
+    };
+
+    var getMyPqcKeys = function (ctx) {
+        if (ctx && ctx.pqcIdentity) { return ctx.pqcIdentity; }
+        if (ctx && ctx.store && ctx.store.pqcIdentity) { return ctx.store.pqcIdentity; }
+        if (ctx && ctx.store && ctx.store.proxy && ctx.store.proxy.pqcIdentity) {
+            return ctx.store.proxy.pqcIdentity;
+        }
+        return null;
+    };
+
+    var getPqcReplayStore = function (ctx) {
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createPersistentReplayStore !== 'function') { return null; }
+        if (ctx && ctx.store && ctx.store._pqcReplayStore) { return ctx.store._pqcReplayStore; }
+        if (ctx && ctx._pqcReplayStore) { return ctx._pqcReplayStore; }
+        var initial = Util.find(ctx, ['store', 'proxy', 'pqcMailboxReplay']);
+        var replayStore = rt.createPersistentReplayStore({ initialEntries: initial });
+        if (ctx) { ctx._pqcReplayStore = replayStore; }
+        if (ctx && ctx.store) { ctx.store._pqcReplayStore = replayStore; }
+        return replayStore;
+    };
+
+    var getPqcContactPinStore = function (ctx) {
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createContactPinStore !== 'function') { return null; }
+        if (ctx && ctx.store && ctx.store._pqcContactPinStore) { return ctx.store._pqcContactPinStore; }
+        if (ctx && ctx._pqcContactPinStore) { return ctx._pqcContactPinStore; }
+        var initial = Util.find(ctx, ['store', 'proxy', 'pqcContactPins']);
+        var clientSuite = Util.find(ctx, ['store', 'proxy', 'pqcClientSuite']);
+        var pinStore = rt.createContactPinStore({
+            initialPins: initial,
+            clientSuite: clientSuite
+        });
+        if (ctx) { ctx._pqcContactPinStore = pinStore; }
+        if (ctx && ctx.store) { ctx.store._pqcContactPinStore = pinStore; }
+        return pinStore;
+    };
+
+    var computeMessageSig = function (cryptMsg) {
+        var rt = resolvePqcRuntime();
+        if (rt && typeof rt.computeChatMessageId === 'function' && rt.isPqcChatFrame(cryptMsg)) {
+            return rt.computeChatMessageId(cryptMsg);
+        }
+        return typeof cryptMsg === 'string' ? cryptMsg.slice(0, 64) : '';
+    };
+
     Msg.setCustomize = data => {
         Messages = data.Messages;
     };
@@ -60,7 +125,8 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
         var friends = getFriendList(proxy);
         var friend;
         for (var k in friends) {
-            if (friends[k].channel === id) {
+            if (friends[k].channel === id
+                || (friends[k].pqcChat && friends[k].pqcChat.chanId === id)) {
                 friend = friends[k];
                 break;
             }
@@ -247,7 +313,7 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
     };
 
     var pushMsg = function (ctx, channel, cryptMsg) {
-        var sig = cryptMsg.slice(0, 64);
+        var sig = computeMessageSig(cryptMsg);
         if (msgAlreadyKnown(channel, sig)) { return; }
         var msg = channel.decrypt(cryptMsg);
 
@@ -334,7 +400,7 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
                     try {
                         return {
                             d: JSON.parse(channel.decrypt(msg[4])),
-                            sig: msg[4].slice(0, 64),
+                            sig: computeMessageSig(msg[4]),
                         };
                     } catch (e) {
                         return void console.log('failed to decrypt');
@@ -516,6 +582,7 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
         var channel = {
             id: data.channel,
             isFriendChat: data.isFriendChat,
+            isPqcChat: Boolean(data.isPqcChat || (encryptor && encryptor.isPqc)),
             isPadChat: data.isPadChat,
             isTeamChat: data.isTeamChat,
             padChan: data.padChan, // Channel ID of the pad linked to this pad chat
@@ -685,10 +752,289 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
         });
     };
 
+    var createFriendChannelCrypto = Msg.createFriendChannelCrypto = function (ctx, friend) {
+        var proxy = (ctx && ctx.store && ctx.store.proxy) || {};
+        var rt = resolvePqcRuntime();
+
+        if (rt && friend && friend.pqcChat && friend.pqcChat.chatSeedB64) {
+            var chatKeys = rt.derivePqChatChannelKeys({
+                chatSeedB64: friend.pqcChat.chatSeedB64,
+                suiteId: friend.pqcChat.suiteId
+            });
+            if (friend.pqcChat.chanId && friend.pqcChat.chanId !== chatKeys.chanId) {
+                var idErr = new Error('Stored PQ chat chanId does not match derived chatSeed');
+                idErr.code = 'E_INVALID_CHAT_INVITATION';
+                throw idErr;
+            }
+            if (friend.pqcChat.vkCommit && friend.pqcChat.vkCommit !== chatKeys.vkCommit) {
+                var vkErr = new Error('Stored PQ chat vkCommit does not match derived chatSeed');
+                vkErr.code = 'E_VALIDATE_KEY_MISMATCH';
+                throw vkErr;
+            }
+            var pqEncryptor = rt.createPqChatEncryptor(chatKeys);
+            var lazyLegacyDecryptor = null;
+            var getLegacyDecryptor = function () {
+                if (lazyLegacyDecryptor) { return lazyLegacyDecryptor; }
+                if (friend.curvePublic && proxy.curvePrivate && Curve && typeof Curve.deriveKeys === 'function') {
+                    var legacyKeys = Curve.deriveKeys(friend.curvePublic, proxy.curvePrivate);
+                    lazyLegacyDecryptor = Curve.createEncryptor(legacyKeys);
+                }
+                return lazyLegacyDecryptor;
+            };
+            return {
+                isPqc: true,
+                channel: chatKeys.chanId,
+                keys: chatKeys,
+                encryptor: {
+                    isPqc: true,
+                    chanId: chatKeys.chanId,
+                    vkCommit: chatKeys.vkCommit,
+                    encrypt: function (plaintext) {
+                        return pqEncryptor.encrypt(plaintext);
+                    },
+                    decrypt: function (ciphertext) {
+                        if (rt.isPqcChatFrame(ciphertext)) {
+                            return pqEncryptor.decrypt(ciphertext);
+                        }
+                        var legacy = getLegacyDecryptor();
+                        if (legacy) {
+                            return legacy.decrypt(ciphertext);
+                        }
+                        throw new Error('Cannot decrypt non-PQ message without legacy Curve keys');
+                    }
+                }
+            };
+        }
+
+        // Historical legacy 1:1 Curve.deriveKeys chat channel (preserved read/write compatibility)
+        var legacyKeys = Curve.deriveKeys(friend.curvePublic, proxy.curvePrivate);
+        return {
+            isPqc: false,
+            channel: friend.channel,
+            keys: legacyKeys,
+            encryptor: Curve.createEncryptor(legacyKeys)
+        };
+    };
+
+    var initiatePqFriendChat = Msg.initiatePqFriendChat = function (ctx, friendInput, opts, _cb) {
+        if (typeof opts === 'function') {
+            _cb = opts;
+            opts = {};
+        }
+        opts = opts || {};
+        var cb = typeof _cb === 'function' ? _cb : function () {};
+
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createPqChatInvitation !== 'function') {
+            return void cb({ error: 'E_PQC_RUNTIME_UNAVAILABLE', code: 'E_PQC_RUNTIME_UNAVAILABLE' });
+        }
+
+        var proxy = (ctx && ctx.store && ctx.store.proxy) || {};
+        var friends = getFriendList(proxy);
+        var friendKey = typeof friendInput === 'string'
+            ? friendInput
+            : (friendInput && (friendInput.curvePublic || friendInput.pqcContactId || friendInput.contactId));
+        var friend = (typeof friendInput === 'object' && friendInput)
+            ? friendInput
+            : (friendKey ? friends[friendKey] : null);
+        if (!friend) {
+            return void cb({ error: 'NO_SUCH_FRIEND', code: 'NO_SUCH_FRIEND' });
+        }
+
+        var myPqcKeys = opts.senderPqcKeys || getMyPqcKeys(ctx);
+        if (!myPqcKeys) {
+            return void cb({ error: 'E_MISSING_PQC_IDENTITY', code: 'E_MISSING_PQC_IDENTITY' });
+        }
+
+        var contactId = opts.contactId || friend.pqcContactId || friend.curvePublic || friendKey;
+        var pinStore = opts.contactPinStore !== undefined ? opts.contactPinStore : getPqcContactPinStore(ctx);
+        var recipientBundle = opts.recipientBundle || friend.pqcBundle || friend.pqcPublicKeyBundle || null;
+
+        if (pinStore && contactId) {
+            try {
+                var resolved = pinStore.verifyOrResolveContact({
+                    contactId: contactId,
+                    bundle: recipientBundle,
+                    kemEpoch: opts.pqcKemEpoch !== undefined ? opts.pqcKemEpoch : friend.pqcKemEpoch,
+                    prevKeyId: opts.pqcPrevKeyId,
+                    rotationSig: opts.pqcRotationSig,
+                    rotationChain: opts.pqcRotationChain,
+                    acknowledgeClassicalFallback: Boolean(opts.acknowledgeClassicalFallback),
+                    clientSuite: opts.clientSuite
+                });
+                if (proxy) { proxy.pqcContactPins = pinStore.exportState(); }
+                if (resolved.mode !== 'pq-pinned') {
+                    return void cb({
+                        error: 'E_CLASSICAL_FALLBACK_ONLY',
+                        code: 'E_CLASSICAL_FALLBACK_ONLY',
+                        resolved: resolved
+                    });
+                }
+                recipientBundle = resolved.bundle;
+            } catch (pinErr) {
+                return void cb({
+                    error: pinErr.code || pinErr.message,
+                    code: pinErr.code
+                });
+            }
+        }
+
+        if (!recipientBundle) {
+            return void cb({ error: 'E_PINNED_PQ_KEY_MISSING', code: 'E_PINNED_PQ_KEY_MISSING' });
+        }
+
+        var created;
+        try {
+            created = rt.createPqChatInvitation({
+                recipientBundle: recipientBundle,
+                senderKeys: myPqcKeys,
+                suiteId: opts.suiteId,
+                envelopeSuite: opts.envelopeSuite,
+                chatSeed: opts.chatSeed,
+                includeSenderBundle: opts.includeSenderBundle !== false,
+                msgId: opts.msgId,
+                sentAt: opts.sentAt,
+                metadata: opts.metadata
+            });
+        } catch (err) {
+            return void cb({ error: err.code || err.message, code: err.code });
+        }
+
+        var storedFriend = (friendKey && friends[friendKey]) ? friends[friendKey] : friend;
+        if (storedFriend.channel && storedFriend.channel !== created.chatKeys.chanId && !storedFriend.legacyChannel) {
+            storedFriend.legacyChannel = storedFriend.channel;
+        }
+        storedFriend.pqcChat = {
+            version: 1,
+            suiteId: created.invitation.suiteId,
+            chatSeedB64: created.invitation.chatSeedB64,
+            vkCommit: created.invitation.vkCommit,
+            chanId: created.invitation.chanId
+        };
+        if (opts.replacePrimaryChannel !== false) {
+            storedFriend.channel = created.chatKeys.chanId;
+        }
+        if (friendKey && !friends[friendKey]) {
+            friends[friendKey] = storedFriend;
+        }
+
+        var deliver = function (done) {
+            var notifChannel = opts.notifications || storedFriend.notifications;
+            var anonRpc = Util.find(ctx, ['store', 'anon_rpc']);
+            if (anonRpc && notifChannel) {
+                return void anonRpc.send("WRITE_PRIVATE_MESSAGE", [
+                    notifChannel,
+                    created.wireString
+                ], function (sendErr) {
+                    if (sendErr) { return void done({ error: sendErr }); }
+                    done(null);
+                });
+            }
+            done(null);
+        };
+
+        deliver(function (deliverErr) {
+            if (deliverErr) { return void cb(deliverErr); }
+            cb({
+                ok: true,
+                type: created.type,
+                chanId: created.chatKeys.chanId,
+                vkCommit: created.chatKeys.vkCommit,
+                invitation: created.invitation,
+                chatKeys: created.chatKeys,
+                wireString: created.wireString,
+                frame: created.frame
+            });
+        });
+    };
+
+    var acceptPqFriendChat = Msg.acceptPqFriendChat = function (ctx, envelopeInput, opts, _cb) {
+        if (typeof opts === 'function') {
+            _cb = opts;
+            opts = {};
+        }
+        opts = opts || {};
+        var cb = typeof _cb === 'function' ? _cb : function () {};
+
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.acceptPqChatInvitation !== 'function') {
+            return void cb({ error: 'E_PQC_RUNTIME_UNAVAILABLE', code: 'E_PQC_RUNTIME_UNAVAILABLE' });
+        }
+
+        var proxy = (ctx && ctx.store && ctx.store.proxy) || {};
+        var myPqcKeys = opts.recipientPqcKeys || getMyPqcKeys(ctx);
+        if (!myPqcKeys) {
+            return void cb({ error: 'E_MISSING_PQC_IDENTITY', code: 'E_MISSING_PQC_IDENTITY' });
+        }
+
+        var replayStore = opts.replayStore !== undefined ? opts.replayStore : getPqcReplayStore(ctx);
+        var pinStore = opts.contactPinStore !== undefined ? opts.contactPinStore : getPqcContactPinStore(ctx);
+
+        var accepted;
+        try {
+            accepted = rt.acceptPqChatInvitation({
+                frame: envelopeInput,
+                recipientKeys: myPqcKeys,
+                pinnedSenderBundle: opts.pinnedSenderBundle,
+                resolveSenderBundle: opts.resolveSenderBundle,
+                contactPinStore: pinStore,
+                contactId: opts.contactId,
+                rotationProof: opts.rotationProof,
+                replayStore: replayStore,
+                nowMs: opts.nowMs,
+                retentionWindowMs: opts.retentionWindowMs,
+                delayedThresholdMs: opts.delayedThresholdMs,
+                maxClockSkewMs: opts.maxClockSkewMs,
+                skipReplayCheck: Boolean(opts.skipReplayCheck),
+                autoPinFirstContact: opts.autoPinFirstContact !== false
+            });
+        } catch (err) {
+            return void cb({ error: err.code || err.message, code: err.code });
+        }
+
+        if (proxy) {
+            if (replayStore) { proxy.pqcMailboxReplay = replayStore.exportState(); }
+            if (pinStore) { proxy.pqcContactPins = pinStore.exportState(); }
+        }
+
+        var friends = getFriendList(proxy);
+        var friendKey = opts.friendKey || opts.curvePublic || opts.contactId || accepted.senderKeyId;
+        var friend = friends[friendKey] || (friends[friendKey] = {
+            curvePublic: opts.curvePublic || undefined,
+            pqcContactId: opts.contactId || accepted.senderKeyId
+        });
+        if (friend.channel && friend.channel !== accepted.chatKeys.chanId && !friend.legacyChannel) {
+            friend.legacyChannel = friend.channel;
+        }
+        friend.pqcChat = {
+            version: 1,
+            suiteId: accepted.invitation.suiteId,
+            chatSeedB64: accepted.invitation.chatSeedB64,
+            vkCommit: accepted.invitation.vkCommit,
+            chanId: accepted.invitation.chanId
+        };
+        if (opts.replacePrimaryChannel !== false) {
+            friend.channel = accepted.chatKeys.chanId;
+        }
+
+        cb({
+            ok: true,
+            type: accepted.type,
+            chanId: accepted.chatKeys.chanId,
+            vkCommit: accepted.chatKeys.vkCommit,
+            invitation: accepted.invitation,
+            chatKeys: accepted.chatKeys,
+            senderBundle: accepted.senderBundle,
+            senderKeyId: accepted.senderKeyId,
+            contactPin: accepted.contactPin,
+            delayed: Boolean(accepted.delayed)
+        });
+    };
+
     var loadFriend = function (ctx, clientId, friend, _cb) {
         var cb = Util.once(Util.mkAsync(_cb));
 
-        var chanId = friend.channel;
+        var chanId = (friend.pqcChat && friend.pqcChat.chanId) || friend.channel;
         var channel = ctx.channels[chanId];
         if (channel) {
             // Fired instantly if already ready
@@ -701,13 +1047,15 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
         }
 
         var proxy = ctx.store.proxy;
-        var keys = Curve.deriveKeys(friend.curvePublic, proxy.curvePrivate);
+        var resolved = createFriendChannelCrypto(ctx, friend);
         var data = {
-            keys: keys,
-            channel: friend.channel,
+            keys: resolved.keys,
+            encryptor: resolved.encryptor,
+            channel: resolved.channel,
             lastKnownHash: friend.lastKnownHash,
             owners: [proxy.edPublic, friend.edPublic],
             isFriendChat: true,
+            isPqcChat: resolved.isPqc,
             clients: clientId ? [clientId] : ctx.friendsClients,
             onReady: cb
         };
@@ -1059,12 +1407,25 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
             openTeamChat(ctx, cId, data, onUpdate, cb);
         };
 
+        messenger.initiatePqFriendChat = function (friendInput, opts, cb) {
+            initiatePqFriendChat(ctx, friendInput, opts, cb);
+        };
+        messenger.acceptPqFriendChat = function (envelopeInput, opts, cb) {
+            acceptPqFriendChat(ctx, envelopeInput, opts, cb);
+        };
+
         messenger.removeClient = function (clientId) {
             removeClient(ctx, clientId);
         };
         messenger.execCommand = function (clientId, obj, cb) {
             var cmd = obj.cmd;
             var data = obj.data;
+            if (cmd === 'INITIATE_PQ_CHAT') {
+                return void initiatePqFriendChat(ctx, data.friend || data.curvePublic, data.opts || data, cb);
+            }
+            if (cmd === 'ACCEPT_PQ_CHAT') {
+                return void acceptPqFriendChat(ctx, data.envelope || data.wireString || data.frame, data.opts || data, cb);
+            }
             if (cmd === 'INIT_FRIENDS') {
                 return void initFriends(ctx, clientId, cb);
             }

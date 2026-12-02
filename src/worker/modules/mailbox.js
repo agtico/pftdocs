@@ -7,6 +7,86 @@ const factory = (Util, Hash,
     const Mailbox = {};
     let BCast = {};
 
+    var _pqcRuntime = null;
+    var resolvePqcRuntime = function () {
+        if (_pqcRuntime) { return _pqcRuntime; }
+        if (typeof globalThis !== 'undefined') {
+            if (globalThis.PostFiatPqcMailbox) { return globalThis.PostFiatPqcMailbox; }
+            if (globalThis.PostFiatPqc && typeof globalThis.PostFiatPqc.sealInternalMailboxMessage === 'function') {
+                return globalThis.PostFiatPqc;
+            }
+        }
+        return null;
+    };
+
+    Mailbox.setPqcRuntime = function (rt) {
+        _pqcRuntime = rt || null;
+        return Mailbox;
+    };
+    Mailbox.getPqcRuntime = function () {
+        return resolvePqcRuntime();
+    };
+
+    var getMyPqcKeys = function (ctx, m) {
+        if (m && m.pqcKeys) { return m.pqcKeys; }
+        if (ctx && ctx.pqcIdentity) { return ctx.pqcIdentity; }
+        if (ctx && ctx.store && ctx.store.pqcIdentity) { return ctx.store.pqcIdentity; }
+        if (ctx && ctx.store && ctx.store.proxy && ctx.store.proxy.pqcIdentity) {
+            return ctx.store.proxy.pqcIdentity;
+        }
+        return null;
+    };
+
+    var getPqcReplayStore = function (ctx) {
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createPersistentReplayStore !== 'function') { return null; }
+        if (ctx && ctx._pqcReplayStore) { return ctx._pqcReplayStore; }
+        if (ctx && ctx.store && ctx.store._pqcReplayStore) { return ctx.store._pqcReplayStore; }
+        var initial = Util.find(ctx, ['store', 'proxy', 'pqcMailboxReplay']);
+        var storeObj = rt.createPersistentReplayStore({ initialEntries: initial });
+        if (ctx) { ctx._pqcReplayStore = storeObj; }
+        if (ctx && ctx.store) { ctx.store._pqcReplayStore = storeObj; }
+        return storeObj;
+    };
+
+    var persistPqcReplayStore = function (ctx, replayStore) {
+        if (!replayStore || typeof replayStore.exportState !== 'function') { return; }
+        if (ctx && ctx.store && ctx.store.proxy) {
+            ctx.store.proxy.pqcMailboxReplay = replayStore.exportState();
+        }
+    };
+
+    var getPqcContactPinStore = function (ctx) {
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createContactPinStore !== 'function') { return null; }
+        if (ctx && ctx._pqcContactPinStore) { return ctx._pqcContactPinStore; }
+        if (ctx && ctx.store && ctx.store._pqcContactPinStore) { return ctx.store._pqcContactPinStore; }
+        var initial = Util.find(ctx, ['store', 'proxy', 'pqcContactPins']);
+        var clientSuite = Util.find(ctx, ['store', 'proxy', 'pqcClientSuite']);
+        var pinStore = rt.createContactPinStore({
+            initialPins: initial,
+            clientSuite: clientSuite
+        });
+        if (ctx) { ctx._pqcContactPinStore = pinStore; }
+        if (ctx && ctx.store) { ctx.store._pqcContactPinStore = pinStore; }
+        return pinStore;
+    };
+
+    var persistPqcContactPinStore = function (ctx, pinStore) {
+        if (!pinStore || typeof pinStore.exportState !== 'function') { return; }
+        if (ctx && ctx.store && ctx.store.proxy) {
+            ctx.store.proxy.pqcContactPins = pinStore.exportState();
+        }
+    };
+
+    var isPqcWireFrame = function (rawMsg) {
+        var rt = resolvePqcRuntime();
+        if (rt && typeof rt.isPqcMailboxWireFrame === 'function') {
+            return rt.isPqcMailboxWireFrame(rawMsg);
+        }
+        return typeof rawMsg === 'string' && rawMsg.indexOf('pqc-mbx1:') === 0;
+    };
+
     Mailbox.setCustomize = data => {
         BCast = data.Broadcast;
     };
@@ -78,10 +158,87 @@ proxy.mailboxes = {
 
     var getMyKeys = function (ctx) {
         var proxy = ctx.store && ctx.store.proxy;
-        if (!proxy.curvePrivate || !proxy.curvePublic) { return; }
+        if (!proxy || !proxy.curvePrivate || !proxy.curvePublic) { return; }
         return {
             curvePrivate: proxy.curvePrivate,
             curvePublic: proxy.curvePublic
+        };
+    };
+
+    var decryptPqcMailboxMessage = Mailbox.decryptMailboxMessage = function (ctx, rawMsg, opts) {
+        opts = opts || {};
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.openInternalMailboxMessage !== 'function') {
+            var err = new Error('PQC mailbox runtime unavailable');
+            err.code = 'E_PQC_RUNTIME_UNAVAILABLE';
+            throw err;
+        }
+        var recipientKeys = opts.recipientKeys || getMyPqcKeys(ctx, opts.mailboxData);
+        if (!recipientKeys) {
+            var missingErr = new Error('Missing local PQ identity keys for mailbox decryption');
+            missingErr.code = 'E_DECRYPT_FAILED';
+            throw missingErr;
+        }
+        var replayStore = opts.replayStore !== undefined ? opts.replayStore : getPqcReplayStore(ctx);
+        var pinStore = opts.contactPinStore !== undefined ? opts.contactPinStore : getPqcContactPinStore(ctx);
+        var opened = rt.openInternalMailboxMessage({
+            frame: rawMsg,
+            recipientKeys: recipientKeys,
+            pinnedSenderBundle: opts.pinnedSenderBundle,
+            resolveSenderBundle: opts.resolveSenderBundle,
+            contactPinStore: pinStore,
+            contactId: opts.contactId,
+            rotationProof: opts.rotationProof,
+            writeGateBundle: opts.writeGateBundle,
+            replayStore: replayStore,
+            nowMs: opts.nowMs,
+            retentionWindowMs: opts.retentionWindowMs,
+            delayedThresholdMs: opts.delayedThresholdMs,
+            maxClockSkewMs: opts.maxClockSkewMs,
+            skipReplayCheck: Boolean(opts.skipReplayCheck),
+            autoPinFirstContact: opts.autoPinFirstContact !== false
+        });
+        persistPqcReplayStore(ctx, replayStore);
+        persistPqcContactPinStore(ctx, pinStore);
+        return opened;
+    };
+
+    var createHybridMailboxEncryptor = Mailbox.createHybridEncryptor = function (ctx, legacyCrypto, m) {
+        return {
+            encrypt: function (text, recipientKey) {
+                if (legacyCrypto && typeof legacyCrypto.encrypt === 'function') {
+                    return legacyCrypto.encrypt(text, recipientKey);
+                }
+                throw new Error('Legacy mailbox encryptor unavailable');
+            },
+            decrypt: function (rawMsg, opts) {
+                if (isPqcWireFrame(rawMsg)) {
+                    var opened = decryptPqcMailboxMessage(ctx, rawMsg, Object.assign({
+                        mailboxData: m
+                    }, opts || {}));
+                    var normalized = {
+                        type: opened.msgType,
+                        content: opened.body,
+                        pqc: true,
+                        envelopeSuite: opened.envelopeSuite,
+                        msgId: opened.msgId,
+                        sentAt: opened.sentAt,
+                        senderKeyId: opened.senderKeyId,
+                        delayed: Boolean(opened.delayed)
+                    };
+                    return {
+                        content: JSON.stringify(normalized),
+                        author: opened.senderKeyId,
+                        pqc: true,
+                        delayed: Boolean(opened.delayed),
+                        opened: opened
+                    };
+                }
+                if (legacyCrypto && typeof legacyCrypto.decrypt === 'function') {
+                    return legacyCrypto.decrypt(rawMsg);
+                }
+                throw new Error('Legacy mailbox decryptor unavailable');
+            }
         };
     };
 
@@ -94,12 +251,111 @@ proxy.mailboxes = {
             }
         };
 
+        var anonRpc = Util.find(ctx, [ 'store', 'anon_rpc', ]);
+        if (!anonRpc) { return void cb({error: "anonymous rpc session not ready"}); }
+
+        // Post-Quantum internal mailbox dispatch (§4.3.2 & §5.2.3 Path C pinning)
+        var pqcRt = resolvePqcRuntime();
+        var myPqcKeys = user.senderPqcKeys || getMyPqcKeys(ctx);
+        var recipientPqcBundle = user.pqcBundle || user.pqcPublicKeyBundle || null;
+        var contactId = user.pqcContactId || user.contactId || user.curvePublic || null;
+        var pinStore = pqcRt ? getPqcContactPinStore(ctx) : null;
+        var hasPinnedContact = Boolean(pinStore && contactId && pinStore.hasPin(contactId));
+
+        if (!/^BROADCAST/.test(type) && pqcRt && (recipientPqcBundle || hasPinnedContact || user.requirePqc)) {
+            if (!user.channel) { return void cb({error: "no notification channel"}); }
+            var resolvedContact = null;
+            if (pinStore && contactId) {
+                try {
+                    resolvedContact = pinStore.verifyOrResolveContact({
+                        contactId: contactId,
+                        bundle: recipientPqcBundle,
+                        kemEpoch: user.pqcKemEpoch,
+                        prevKeyId: user.pqcPrevKeyId,
+                        rotationSig: user.pqcRotationSig,
+                        rotationChain: user.pqcRotationChain,
+                        acknowledgeClassicalFallback: Boolean(user.acknowledgeClassicalFallback),
+                        clientSuite: user.clientSuite
+                    });
+                    persistPqcContactPinStore(ctx, pinStore);
+                } catch (pinErr) {
+                    return void cb({
+                        error: pinErr.code || pinErr.message,
+                        code: pinErr.code || 'E_PINNED_PQ_KEY_MISMATCH',
+                        message: pinErr.message
+                    });
+                }
+            }
+
+            if (!resolvedContact || resolvedContact.mode === 'pq-pinned') {
+                if (!myPqcKeys) { return void cb({error: "missing PQ identity keys"}); }
+                var targetBundle = (resolvedContact && resolvedContact.bundle) || recipientPqcBundle;
+                if (!targetBundle) {
+                    return void cb({
+                        error: 'E_PINNED_PQ_KEY_MISSING',
+                        code: 'E_PINNED_PQ_KEY_MISSING'
+                    });
+                }
+
+                if (typeof(msg) === "object" && msg !== null && !msg.user
+                    && type !== pqcRt.PQ_CHAT_INIT_MSG_TYPE
+                    && ctx && ctx.store && ctx.store.proxy && ctx.store.proxy.curvePublic) {
+                    var myPqcUserData = Messaging.createData(ctx.store.proxy, false);
+                    msg.user = myPqcUserData;
+                }
+
+                var sealed;
+                try {
+                    sealed = pqcRt.sealInternalMailboxMessage({
+                        recipientBundle: targetBundle,
+                        senderKeys: myPqcKeys,
+                        envelopeSuite: user.envelopeSuite,
+                        msgType: type,
+                        body: msg,
+                        msgId: user.msgId,
+                        sentAt: user.sentAt,
+                        includeSenderBundle: user.includeSenderBundle !== false,
+                        writeGateSigner: user.writeGateSigner
+                    });
+                } catch (sealErr) {
+                    return void cb({
+                        error: sealErr.code || sealErr.message,
+                        code: sealErr.code
+                    });
+                }
+
+                var pqcWire = sealed.wireString;
+                var pqcHash = sealed.payload.msgId;
+                if (user.viewed) {
+                    var pqcTeam = Util.find(ctx, ['store', 'proxy', 'teams', user.viewed]);
+                    if (pqcTeam) {
+                        var pqcViewed = Util.find(pqcTeam, ['keys', 'mailbox', 'viewed']);
+                        if (Array.isArray(pqcViewed)) { pqcViewed.push(pqcHash); }
+                    }
+                }
+
+                return void anonRpc.send("WRITE_PRIVATE_MESSAGE", [
+                    user.channel,
+                    pqcWire
+                ], function (err) {
+                    if (err) {
+                        return void cb({ error: err });
+                    }
+                    return void cb({
+                        hash: pqcHash,
+                        msgId: pqcHash,
+                        pqc: true,
+                        envelopeSuite: sealed.envelopeSuite,
+                        wireString: pqcWire,
+                        framingOverheadBytes: sealed.framingOverheadBytes
+                    });
+                });
+            }
+        }
+
         if (!Crypto.Mailbox) {
             return void cb({error: "chainpad-crypto is outdated and doesn't support mailboxes."});
         }
-
-        var anonRpc = Util.find(ctx, [ 'store', 'anon_rpc', ]);
-        if (!anonRpc) { return void cb({error: "anonymous rpc session not ready"}); }
 
         // Broadcast mailbox doesn't use encryption. Sending messages there is restricted
         // to admins in the server directly
@@ -298,15 +554,14 @@ proxy.mailboxes = {
             },
             data: m
         };
-        if (!Crypto.Mailbox) {
-            return void console.error("chainpad-crypto is outdated and doesn't support mailboxes.");
-        }
         var keys = m.keys || getMyKeys(ctx);
-        if (!keys && !m.decrypted) { return void console.error("missing asymmetric encryption keys"); }
-        var crypto = m.decrypted ? {
+        var myPqcKeys = getMyPqcKeys(ctx, m);
+        if (!keys && !myPqcKeys && !m.decrypted) { return void console.error("missing asymmetric encryption keys"); }
+        var legacyCrypto = m.decrypted ? {
             encrypt: function (x) { return x; },
             decrypt: function (x) { return x; }
-        } : Crypto.Mailbox.createEncryptor(keys);
+        } : (keys && Crypto.Mailbox ? Crypto.Mailbox.createEncryptor(keys) : null);
+        var crypto = m.decrypted ? legacyCrypto : createHybridMailboxEncryptor(ctx, legacyCrypto, m);
         box.encryptor = crypto;
         var cfg = {
             network: ctx.store.network,
@@ -339,7 +594,7 @@ proxy.mailboxes = {
                     };
                     showMessage(ctx, type, message);
                     cb(hash);
-                }, keys.curvePublic);
+                }, keys ? keys.curvePublic : undefined);
             };
             box.queue.forEach(function (msg) {
                 box.sendMessage(msg);
@@ -358,13 +613,18 @@ proxy.mailboxes = {
                 console.error(e);
             }
             if (author) { msg.author = author; }
+            var isDelayed = Boolean((msg && msg.delayed) || (data && data.delayed));
+            if (isDelayed && msg && typeof msg === 'object') {
+                msg.delayed = true;
+            }
             box.history.push(hash);
             if (isMessageNew(hash, m)) {
                 // Message should be displayed
                 var message = {
                     msg: msg,
                     hash: hash,
-                    time: time
+                    time: time,
+                    delayed: isDelayed
                 };
                 var notify = box.ready;
                 Handlers.add(ctx, box, message, function (dismissed, toDismiss, invalid) {
@@ -467,6 +727,9 @@ proxy.mailboxes = {
                         var decrypted = box.encryptor.decrypt(_msg[4]);
                         message = JSON.parse(decrypted.content);
                         message.author = decrypted.author;
+                        if (decrypted.delayed) {
+                            message.delayed = true;
+                        }
                     } catch (e) {
                         console.log(e);
                     }
@@ -476,6 +739,7 @@ proxy.mailboxes = {
                     txid: txid,
                     time: _msg[5],
                     message: message,
+                    delayed: Boolean(message && message.delayed),
                     hash: hash
                 }, [req.cId]);
             } else if (type === 'HISTORY_RANGE_END') {
@@ -560,7 +824,7 @@ proxy.mailboxes = {
             clients: [],
             boxes: {},
             req: {},
-            loggedIn: store.loggedIn && store.proxy.edPublic
+            loggedIn: store.loggedIn && (store.proxy.edPublic || store.proxy.pqcIdentity || store.pqcIdentity)
         };
 
         initializeMailboxes(ctx, mailboxes);
@@ -645,6 +909,16 @@ proxy.mailboxes = {
         mailbox.sendTo = function (type, msg, user, cb) {
             if (!ctx.loggedIn) { return void cb({error:'NOT_LOGGED_IN'}); }
             sendTo(ctx, type, msg, user, cb);
+        };
+
+        mailbox.decryptMessage = function (rawMsg, opts) {
+            return decryptPqcMailboxMessage(ctx, rawMsg, opts);
+        };
+        mailbox.getPqcReplayStore = function () {
+            return getPqcReplayStore(ctx);
+        };
+        mailbox.getPqcContactPinStore = function () {
+            return getPqcContactPinStore(ctx);
         };
 
         mailbox.removeClient = function (clientId) {

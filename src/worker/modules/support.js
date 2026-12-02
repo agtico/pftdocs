@@ -7,6 +7,181 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
     const Support = {};
     let ApiConfig = {};
 
+    var _pqcRuntime = null;
+    var resolvePqcRuntime = function () {
+        if (_pqcRuntime) { return _pqcRuntime; }
+        if (typeof globalThis !== 'undefined') {
+            if (globalThis.PostFiatPqcMailbox) { return globalThis.PostFiatPqcMailbox; }
+            if (globalThis.PostFiatPqc && typeof globalThis.PostFiatPqc.sealInternalMailboxMessage === 'function') {
+                return globalThis.PostFiatPqc;
+            }
+        }
+        return null;
+    };
+
+    Support.setPqcRuntime = function (rt) {
+        _pqcRuntime = rt || null;
+        return Support;
+    };
+    Support.getPqcRuntime = function () {
+        return resolvePqcRuntime();
+    };
+
+    var getMyPqcKeys = function (ctx, isAdmin) {
+        var proxy = ctx && ctx.store && ctx.store.proxy;
+        if (isAdmin) {
+            var adminPqc = Util.find(proxy, ['mailboxes', 'supportteam', 'pqcKeys']);
+            if (adminPqc) { return adminPqc; }
+        }
+        if (ctx && ctx.pqcIdentity) { return ctx.pqcIdentity; }
+        if (ctx && ctx.store && ctx.store.pqcIdentity) { return ctx.store.pqcIdentity; }
+        if (proxy && proxy.pqcIdentity) { return proxy.pqcIdentity; }
+        return null;
+    };
+
+    var getPqcReplayStore = function (ctx) {
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createPersistentReplayStore !== 'function') { return null; }
+        if (ctx && ctx.store && ctx.store._pqcReplayStore) { return ctx.store._pqcReplayStore; }
+        if (ctx && ctx._pqcReplayStore) { return ctx._pqcReplayStore; }
+        var initial = Util.find(ctx, ['store', 'proxy', 'pqcMailboxReplay']);
+        var replayStore = rt.createPersistentReplayStore({ initialEntries: initial });
+        if (ctx) { ctx._pqcReplayStore = replayStore; }
+        if (ctx && ctx.store) { ctx.store._pqcReplayStore = replayStore; }
+        return replayStore;
+    };
+
+    var getPqcContactPinStore = function (ctx) {
+        var rt = resolvePqcRuntime();
+        if (!rt || typeof rt.createContactPinStore !== 'function') { return null; }
+        if (ctx && ctx.store && ctx.store._pqcContactPinStore) { return ctx.store._pqcContactPinStore; }
+        if (ctx && ctx._pqcContactPinStore) { return ctx._pqcContactPinStore; }
+        var initial = Util.find(ctx, ['store', 'proxy', 'pqcContactPins']);
+        var clientSuite = Util.find(ctx, ['store', 'proxy', 'pqcClientSuite']);
+        var pinStore = rt.createContactPinStore({
+            initialPins: initial,
+            clientSuite: clientSuite
+        });
+        if (ctx) { ctx._pqcContactPinStore = pinStore; }
+        if (ctx && ctx.store) { ctx.store._pqcContactPinStore = pinStore; }
+        return pinStore;
+    };
+
+    var createSupportTicketCrypto = Support.createTicketCrypto = function (ctx, opts) {
+        opts = opts || {};
+        var rt = resolvePqcRuntime();
+        var legacyCrypto = null;
+        if (opts.theirPublic && opts.myCurve && Crypto && Crypto.Curve) {
+            var legacyKeys = Crypto.Curve.deriveKeys(opts.theirPublic, opts.myCurve);
+            legacyCrypto = Crypto.Curve.createEncryptor(legacyKeys);
+        }
+
+        var pqChatEncryptor = null;
+        if (rt && opts.pqcChatSeedB64 && typeof rt.derivePqChatChannelKeys === 'function') {
+            var chatKeys = rt.derivePqChatChannelKeys({
+                chatSeedB64: opts.pqcChatSeedB64,
+                suiteId: opts.pqcSuiteId
+            });
+            pqChatEncryptor = rt.createPqChatEncryptor(chatKeys);
+        }
+
+        var senderPqcKeys = opts.myPqcKeys || getMyPqcKeys(ctx, Boolean(opts.isAdmin));
+        var recipientPqcBundle = opts.theirPqcBundle || opts.pqcBundle || null;
+        var pinStore = opts.contactPinStore !== undefined ? opts.contactPinStore : getPqcContactPinStore(ctx);
+        var replayStore = opts.replayStore !== undefined ? opts.replayStore : getPqcReplayStore(ctx);
+        var contactId = opts.contactId || opts.theirPublic || 'support-team';
+
+        return {
+            isPqc: Boolean(rt && (pqChatEncryptor || (senderPqcKeys && recipientPqcBundle))),
+            encrypt: function (text) {
+                if (pqChatEncryptor) {
+                    return pqChatEncryptor.encrypt(text);
+                }
+                if (rt && senderPqcKeys && recipientPqcBundle) {
+                    var targetBundle = recipientPqcBundle;
+                    if (pinStore && contactId) {
+                        var resolved = pinStore.verifyOrResolveContact({
+                            contactId: contactId,
+                            bundle: recipientPqcBundle,
+                            kemEpoch: opts.pqcKemEpoch,
+                            prevKeyId: opts.pqcPrevKeyId,
+                            rotationSig: opts.pqcRotationSig,
+                            rotationChain: opts.pqcRotationChain,
+                            acknowledgeClassicalFallback: Boolean(opts.acknowledgeClassicalFallback)
+                        });
+                        if (ctx && ctx.store && ctx.store.proxy) {
+                            ctx.store.proxy.pqcContactPins = pinStore.exportState();
+                        }
+                        if (resolved && resolved.bundle) { targetBundle = resolved.bundle; }
+                    }
+                    var payloadBody;
+                    try {
+                        payloadBody = JSON.parse(text);
+                    } catch (_) {
+                        payloadBody = { raw: text };
+                    }
+                    var sealed = rt.sealInternalMailboxMessage({
+                        recipientBundle: targetBundle,
+                        senderKeys: senderPqcKeys,
+                        envelopeSuite: opts.envelopeSuite,
+                        msgType: opts.msgType || 'SUPPORT_TICKET_MSG',
+                        body: payloadBody,
+                        msgId: opts.msgId,
+                        sentAt: opts.sentAt,
+                        includeSenderBundle: opts.includeSenderBundle !== false
+                    });
+                    return sealed.wireString;
+                }
+                if (rt && pinStore && contactId && pinStore.hasPin(contactId)) {
+                    var err = new Error('Pinned support contact PQ bundle missing');
+                    err.code = 'E_PINNED_PQ_KEY_MISSING';
+                    throw err;
+                }
+                if (!legacyCrypto) {
+                    throw new Error('Missing support ticket encryption keys');
+                }
+                return legacyCrypto.encrypt(text);
+            },
+            decrypt: function (ciphertext, decryptOpts) {
+                decryptOpts = decryptOpts || {};
+                if (rt && pqChatEncryptor && rt.isPqcChatFrame(ciphertext)) {
+                    return pqChatEncryptor.decrypt(ciphertext);
+                }
+                if (rt && rt.isPqcMailboxWireFrame(ciphertext)) {
+                    var myKeys = decryptOpts.recipientKeys || senderPqcKeys;
+                    var opened = rt.openInternalMailboxMessage({
+                        frame: ciphertext,
+                        recipientKeys: myKeys,
+                        pinnedSenderBundle: decryptOpts.pinnedSenderBundle,
+                        contactPinStore: decryptOpts.contactPinStore !== undefined ? decryptOpts.contactPinStore : pinStore,
+                        contactId: decryptOpts.contactId || contactId,
+                        replayStore: decryptOpts.replayStore !== undefined ? decryptOpts.replayStore : replayStore,
+                        nowMs: decryptOpts.nowMs,
+                        retentionWindowMs: decryptOpts.retentionWindowMs,
+                        delayedThresholdMs: decryptOpts.delayedThresholdMs,
+                        maxClockSkewMs: decryptOpts.maxClockSkewMs,
+                        skipReplayCheck: Boolean(decryptOpts.skipReplayCheck)
+                    });
+                    if (ctx && ctx.store && ctx.store.proxy) {
+                        if (replayStore) { ctx.store.proxy.pqcMailboxReplay = replayStore.exportState(); }
+                        if (pinStore) { ctx.store.proxy.pqcContactPins = pinStore.exportState(); }
+                    }
+                    var bodyObj = opened.body && typeof opened.body === 'object'
+                        ? Object.assign({}, opened.body)
+                        : { value: opened.body };
+                    bodyObj.pqc = true;
+                    bodyObj.senderKeyId = opened.senderKeyId;
+                    bodyObj.delayed = Boolean(opened.delayed);
+                    return JSON.stringify(bodyObj);
+                }
+                if (!legacyCrypto) {
+                    throw new Error('Missing legacy support ticket decryption keys');
+                }
+                return legacyCrypto.decrypt(ciphertext);
+            }
+        };
+    };
+
     Support.setCustomize = data => {
         ApiConfig = data.ApiConfig;
     };
@@ -44,9 +219,11 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 return ctx.adminRdyEvt.reg(() => {
                     cb(null, {
                         supportKey: supportKey,
+                        supportPqcBundle: NewConfig.supportPqcBundle || data.supportPqcBundle,
                         myCurve: data.adminCurvePrivate || Util.find(ctx.store.proxy, [
                                     'mailboxes', 'supportteam', 'keys', 'curvePrivate']),
                         theirPublic: data.curvePublic,
+                        theirPqcBundle: data.pqcBundle || data.pqcPublicKeyBundle,
                         notifKey: data.curvePublic
                     });
                 });
@@ -54,8 +231,10 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
 
             cb(null, {
                 supportKey: supportKey,
+                supportPqcBundle: NewConfig.supportPqcBundle || data.supportPqcBundle,
                 myCurve: ctx.store.proxy.curvePrivate,
                 theirPublic: data.curvePublic || supportKey, // old tickets may use deprecated key
+                theirPqcBundle: data.pqcBundle || NewConfig.supportPqcBundle,
                 notifKey: supportKey
             });
         });
@@ -64,7 +243,7 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
     // Get the content of a ticket mailbox and close it
     var getContent = function (ctx, data, isAdmin, _cb) {
         var cb = Util.once(Util.mkAsync(_cb));
-        var theirPublic, myCurve;
+        var theirPublic, myCurve, theirPqcBundle;
         nThen((waitFor) => {
             getKeys(ctx, isAdmin, data, waitFor((err, obj) => {
                 if (err) {
@@ -73,10 +252,18 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 }
                 theirPublic = obj.theirPublic;
                 myCurve = obj.myCurve;
+                theirPqcBundle = obj.theirPqcBundle;
             }));
         }).nThen(() => {
-            var keys = Crypto.Curve.deriveKeys(theirPublic, myCurve);
-            var crypto = Crypto.Curve.createEncryptor(keys);
+            var crypto = createSupportTicketCrypto(ctx, {
+                isAdmin: isAdmin,
+                theirPublic: theirPublic,
+                myCurve: myCurve,
+                theirPqcBundle: theirPqcBundle,
+                pqcChatSeedB64: data.pqcChatSeedB64,
+                pqcSuiteId: data.pqcSuiteId,
+                contactId: data.pqcContactId || theirPublic
+            });
             var cfg = {
                 network: ctx.store.network,
                 channel: data.channel,
@@ -92,8 +279,8 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 cpNf.stop();
             };
             cb = Util.both(close, cb);
-            cfg.onMessage = function (msg, user, vKey, isCp, hash, author, data) {
-                var time = data && data.time;
+            cfg.onMessage = function (msg, user, vKey, isCp, hash, author, msgData) {
+                var time = msgData && msgData.time;
                 try {
                     msg = JSON.parse(msg);
                 } catch (e) {
@@ -102,6 +289,7 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 }
                 msg.time = time;
                 if (author) { msg.author = author; }
+                if (msgData && msgData.delayed) { msg.delayed = true; }
                 all.push(msg);
             };
             cfg.onError = cb;
@@ -122,7 +310,7 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
         var channel = data.channel;
         var title = data.title;
         var ticket = data.ticket;
-        var supportKey, theirPublic, myCurve;
+        var supportKey, theirPublic, myCurve, theirPqcBundle;
         var time = +new Date();
         nThen((waitFor) => {
             // Send ticket to the admins and call back
@@ -134,15 +322,30 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 supportKey = obj.supportKey;
                 theirPublic = obj.theirPublic;
                 myCurve = obj.myCurve;
+                theirPqcBundle = obj.theirPqcBundle;
                 // No need for notifKey here: users can only create tickets for the
                 // currently used key
             }));
         }).nThen((waitFor) => {
-            // Create ticket mailbox
-            var keys = Crypto.Curve.deriveKeys(theirPublic, myCurve);
-            var crypto = Crypto.Curve.createEncryptor(keys);
-            var text = JSON.stringify(ticket);
-            var ciphertext = crypto.encrypt(text);
+            // Create ticket mailbox (PQ envelope / /4h/ channel when available, legacy Curve otherwise)
+            var ciphertext;
+            try {
+                var crypto = createSupportTicketCrypto(ctx, {
+                    isAdmin: isAdmin,
+                    theirPublic: theirPublic,
+                    myCurve: myCurve,
+                    theirPqcBundle: theirPqcBundle,
+                    pqcChatSeedB64: data.pqcChatSeedB64,
+                    pqcSuiteId: data.pqcSuiteId,
+                    contactId: data.pqcContactId || theirPublic,
+                    acknowledgeClassicalFallback: Boolean(data.acknowledgeClassicalFallback)
+                });
+                var text = JSON.stringify(ticket);
+                ciphertext = crypto.encrypt(text);
+            } catch (encErr) {
+                waitFor.abort();
+                return void cb({ error: encErr.code || encErr.message, code: encErr.code });
+            }
             anonRpc.send("WRITE_PRIVATE_MESSAGE", [
                 channel,
                 ciphertext
@@ -171,6 +374,7 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 supportKey: supportKey, // Store current support key
                 lastAdmin: true,
                 authorKey: data.curvePublic,
+                pqcBundle: theirPqcBundle || undefined,
                 notifications: data.notifications // Ticket created as admin, add user chan
             };
         }).nThen((waitFor) => {
@@ -179,7 +383,8 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
             ctx.supportData[channel] = {
                 time: +new Date(),
                 title: title,
-                curvePublic: supportKey // Old tickets still use previous keys
+                curvePublic: supportKey, // Old tickets still use previous keys
+                pqcBundle: theirPqcBundle || undefined
             };
             ctx.Store.onSync(null, waitFor());
         }).nThen((waitFor) => {
@@ -198,7 +403,9 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 }
             }, {
                 channel: notifChannel,
-                curvePublic: theirPublic
+                curvePublic: theirPublic,
+                pqcBundle: theirPqcBundle || undefined,
+                pqcContactId: data.pqcContactId || theirPublic
             }, waitFor((obj) => {
                 console.error(obj);
                 // Don't store the ticket in case of error
@@ -223,7 +430,9 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 }
             }, {
                 channel: notifChannel,
-                curvePublic: theirPublic
+                curvePublic: theirPublic,
+                pqcBundle: theirPqcBundle || undefined,
+                pqcContactId: data.pqcContactId || theirPublic
             }, () => {});
         });
     };
@@ -234,7 +443,7 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
         if (!mailbox) { return void cb('E_NOT_READY'); }
         if (!anonRpc) { return void cb("anonymous rpc session not ready"); }
         if (!data?.ticket) { return void cb('E_NO_DATA'); }
-        var theirPublic, myCurve, notifKey;
+        var theirPublic, myCurve, notifKey, theirPqcBundle;
         var time;
         nThen((waitFor) => {
             // Get correct keys
@@ -246,13 +455,28 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 theirPublic = obj.theirPublic;
                 myCurve = obj.myCurve;
                 notifKey = obj.notifKey;
+                theirPqcBundle = obj.theirPqcBundle;
             }));
         }).nThen((waitFor) => {
             // Send message
-            var keys = Crypto.Curve.deriveKeys(theirPublic, myCurve);
-            var crypto = Crypto.Curve.createEncryptor(keys);
-            var text = JSON.stringify(data.ticket);
-            var ciphertext = crypto.encrypt(text);
+            var ciphertext;
+            try {
+                var crypto = createSupportTicketCrypto(ctx, {
+                    isAdmin: isAdmin,
+                    theirPublic: theirPublic,
+                    myCurve: myCurve,
+                    theirPqcBundle: theirPqcBundle,
+                    pqcChatSeedB64: data.pqcChatSeedB64,
+                    pqcSuiteId: data.pqcSuiteId,
+                    contactId: data.pqcContactId || theirPublic,
+                    acknowledgeClassicalFallback: Boolean(data.acknowledgeClassicalFallback)
+                });
+                var text = JSON.stringify(data.ticket);
+                ciphertext = crypto.encrypt(text);
+            } catch (encErr) {
+                waitFor.abort();
+                return void cb(encErr.code || encErr.message);
+            }
             anonRpc.send("WRITE_PRIVATE_MESSAGE", [
                 data.channel,
                 ciphertext
@@ -279,7 +503,9 @@ const factory = (Util, Hash, Realtime, Pinpad, Crypt,
                 }
             }, {
                 channel: notifChannel,
-                curvePublic: notifKey
+                curvePublic: notifKey,
+                pqcBundle: theirPqcBundle || undefined,
+                pqcContactId: data.pqcContactId || notifKey
             }, () => {
                 // Do nothing, not a problem if notifications fail
             });
