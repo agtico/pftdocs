@@ -19,11 +19,12 @@ define([
     '/common/common-hash.js',
     '/common/outer/http-command.js',
     '/common/postfiat-wallet-auth.js',
+    '/common/user-object.js',
 
     '/components/tweetnacl/nacl-fast.min.js',
     '/components/scrypt-async/scrypt-async.min.js', // better load speed
 ], function (Listmap, Crypto, Util, NetConfig, Cred, ChainPad, Realtime, Constants,
-            Feedback, LocalStore, Messages, nThen, Block, Hash, ServerCommand, WalletAuth) {
+            Feedback, LocalStore, Messages, nThen, Block, Hash, ServerCommand, WalletAuth, UserObject) {
     var Nacl = window.nacl;
 
     var Exports = {
@@ -254,7 +255,12 @@ define([
         return opt;
     };
 
-    var modernLoginRegister = function (opt, isRegister, cb, res) {
+    function tagMigratedDrive(drive, keys) {
+        const cryptor = UserObject.createCryptor(keys.secondaryKey);
+        WalletAuth.tagMigratedDrive(drive, entry => UserObject.getHref(entry, cryptor));
+    }
+
+    var modernLoginRegister = function (opt, isRegister, cb, res, upgrade) {
         res = res || {};
         // according to the location derived from the credentials which you entered
         loadUserObject(opt, function (err, rt) {
@@ -290,13 +296,27 @@ define([
                 LocalStore.setSessionToken(res.auth_token.bearer);
             }
 
+            function finishExisting() {
+                if (!upgrade || !res.legacyV1 || res.requiresLegacyAuth) {
+                    return persistLogin(opt, undefined, res.blockHash, res.uname, function () { cb(void 0, res, RT); });
+                }
+                upgrade(res.blockInfo, res.opt.blockKeys).then(function (session) {
+                    tagMigratedDrive(proxy.drive, opt.keys);
+                    setTimeout(function () {
+                        Realtime.whenRealtimeSyncs(rt.realtime, function () {
+                            LocalStore.pqcLogin(res.userHash, res.uname, session.metadata, opt.isWallet, function () {
+                                cb(void 0, res, RT);
+                            });
+                        });
+                    });
+                }).catch(function (err) { cb(err.code || err.message); });
+            }
+
             // they tried to register, but those exact credentials exist
             if (isRegister && !isProxyEmpty(rt.proxy)) {
                 if (opt.isWallet) {
                     Feedback.send('LOGIN', true);
-                    return void persistLogin(opt, undefined, res.blockHash, res.uname, function () {
-                        cb(void 0, res, RT);
-                    });
+                    return void finishExisting();
                 }
                 //rt.network.disconnect();
                 return void cb('ALREADY_REGISTERED');
@@ -307,9 +327,7 @@ define([
                 var LS_LANG = "CRYPTPAD_LANG";
                 if (l) { localStorage.setItem(LS_LANG, l); }
 
-                return void persistLogin(opt, undefined, res.blockHash, res.uname, function () {
-                    cb(void 0, res, RT);
-                });
+                return void finishExisting();
             }
 
             if (isRegister && isProxyEmpty(rt.proxy)) {
@@ -334,7 +352,7 @@ define([
         });
     };
 
-    Exports.loginOrRegister = function (config, cb) {
+    var legacyLoginOrRegister = function (config, cb, upgrade) {
         let { uname, passwd, token, isRegister, onOTP, ssoAuth, walletAuth } = config;
         if (typeof(cb) !== 'function') { return; }
 
@@ -423,7 +441,8 @@ define([
             var responseToDecryptedBlock = function (response, cb) {
                 response.arrayBuffer().then(arraybuffer => {
                     arraybuffer = new Uint8Array(arraybuffer);
-                    var decryptedBlock =  Block.decrypt(arraybuffer, blockKeys);
+                    res.legacyV1 = arraybuffer[0] === 0;
+                    var decryptedBlock = Block.decrypt(arraybuffer, blockKeys);
                     if (!decryptedBlock) {
                         console.error("BLOCK DECRYPTION ERROR");
                         return void cb("BLOCK_DECRYPTION_ERROR");
@@ -439,6 +458,7 @@ define([
                 // request the block without credentials
                 }, w(function (err, response) {
                     if (err === 401) {
+                        res.requiresLegacyAuth = true;
                         missingSSO = response && response.sso;
                         missingAuth = response && response.method;
                         return void console.log("Block requires 2FA");
@@ -579,7 +599,7 @@ define([
                 // No error and data: success modern login
                 waitFor.abort();
                 cb(void 0, data);
-            }), res);
+            }), res, upgrade);
         }).nThen(function (waitFor) {
             console.log("creating request to publish a login block");
 
@@ -628,6 +648,70 @@ define([
                 });
             }));
         });
+    };
+
+    Exports.changePassphraseV2 = function (credentials, newPassphrase, options = {}) {
+        const client = Block.createV2Client({core: options.core, pqc: options.pqc, store: LocalStore});
+        if (credentials.username) {
+            credentials = {...credentials, username: credentials.username.toLowerCase(), instanceSalt: Cred.customSalt()};
+        }
+        return WalletAuth.changePassphraseV2(client, credentials, newPassphrase, options.newKeyfile);
+    };
+
+    // PQ credentials live only in the outer login call. Older signature-only
+    // callers may also have an already unlocked wallet on this origin.
+    Exports.loginOrRegister = async function (config, cb) {
+        if (typeof cb !== 'function') { return; }
+        try {
+            const core = config.core || window.PostFiatWalletCore;
+            const pqc = config.pqc || window.PostFiatPqc;
+            const wallet = config.walletAuth;
+            let mnemonic = wallet?.mnemonic;
+            if (!mnemonic && !wallet?.passphrase && wallet?.signature && core?.deriveLoginBlockAccess && pqc?.signBundleDetached) {
+                const session = await core.restoreSessionWallet?.();
+                if (session?.wallet?.address === wallet.address && core.normalizeMnemonic(session.mnemonic)
+                    .split(' ').length === 24) { mnemonic = session.mnemonic; }
+            }
+            const walletLogin = Boolean(wallet && (mnemonic || wallet.passphrase));
+            const passwordLogin = !wallet && !config.ssoAuth && config.passwd && core?.deriveLoginBlockAccess &&
+                pqc?.signBundleDetached;
+            if (!walletLogin && !passwordLogin) { return legacyLoginOrRegister(config, cb); }
+            const client = Block.createV2Client({core, pqc, store: LocalStore});
+            const credentials = walletLogin ? {walletAddress: wallet.address, mnemonic, passphrase: wallet.passphrase,
+                keyfile: wallet.keyfile, suiteId: wallet.suiteId} :
+                {username: config.uname.toLowerCase(), passphrase: config.passwd, instanceSalt: Cred.customSalt(),
+                    suiteId: config.suiteId};
+            const access = await WalletAuth.deriveV2Access(client, credentials);
+            let session;
+            try {
+                session = await WalletAuth.recoverLoginV2(client, access);
+            } catch (err) {
+                if (!err.missingBlock) { throw err; }
+                if (walletLogin && !wallet.signature) {
+                    if (!mnemonic) { throw new Error('E_LEGACY_WALLET_SIGNATURE_REQUIRED'); }
+                    const message = WalletAuth.getLoginMessage(access.walletAddress);
+                    const signed = core.signMessage(mnemonic, message);
+                    config = {...config, walletAuth: {...wallet, address: access.walletAddress,
+                        message, publicKey: signed.publicKey, signature: signed.signature}};
+                }
+                return legacyLoginOrRegister(config, cb, (drive, keys) => WalletAuth.upgradeLoginV1(client, access, drive, keys));
+            }
+            const drive = session.payload.drive;
+            const name = access.walletAddress || credentials.username;
+            const opt = loginOptionsFromBlock(drive);
+            loadUserObject(opt, function (err, rt) {
+                if (err || isProxyEmpty(rt.proxy)) { return cb(err || 'NO_SUCH_USER'); }
+                if (session.metadata.upgradedFromV1) { tagMigratedDrive(rt.proxy.drive, opt.keys); }
+                setTimeout(function () {
+                    Realtime.whenRealtimeSyncs(rt.realtime, function () {
+                        LocalStore.pqcLogin(drive.User_hash, name, session.metadata, walletLogin, function () {
+                            cb(void 0, {proxy: rt.proxy, realtime: rt.realtime, network: rt.network,
+                                userHash: drive.User_hash, uname: name, userName: name});
+                        });
+                    });
+                });
+            });
+        } catch (err) { cb(err.code || err.message); }
     };
 
     return Exports;
