@@ -54,19 +54,19 @@ flowchart TD
 ### Lane 0A — Crypto Core & Wire Contracts (1 Agent — Critical Path)
 **Owned files:** `package.json`, `package-lock.json`, `src/common/pqc-provider.mjs` *(new)*, `src/common/pqc-envelope.mjs` *(new)*, `scripts/tests/postfiat-pqc-provider.test.mjs` *(new)*
 
-- [ ] Cut `feat/pqc-mvp` branch from `main` in `/home/pfrpc/repos/pftdocs`.
-- [ ] Install pinned `@noble/post-quantum` in `package.json`.
-- [ ] Implement `src/common/pqc-provider.mjs` exposing `mlKem1024KeyGen`, `mlKem1024Encaps`, `mlKem1024Decaps`, `mlDsa87KeyGen`, `mlDsa87Sign` (pure FIPS 204 `ctx`), `mlDsa87Verify`, `aeadEncrypt`/`aeadDecrypt`, `hkdfSha512`, `hmacSha384`, `scrypt`, `pbkdf2Sha512`, `sha384`, `sha512` (auto-dispatching native `node:crypto` when Node ≥ 24.7, WebCrypto when available, else `@noble/post-quantum`).
-- [ ] Implement `src/common/pqc-envelope.mjs` exporting `LPB-v1` helpers (`LP`, `LP16`), `canonicalPublicKeyBundle` + `keyId` (`§3.2`), hybrid/strict detached signatures (`§3.3`), subkeyed `AES-256-GCM` AEAD frame (`§4.1.1`), and `HybridKEM.Encaps`/`Decaps` + inner authenticated envelope (`§4.3.1`–`§4.3.2`).
-- [ ] Add `scripts/tests/postfiat-pqc-provider.test.mjs` verifying all §6 hex vectors AND generating real seeded `ML-KEM-1024` + `ML-DSA-87` end-to-end KATs (back-fill real PQ vectors into §6 of the spec).
-- [ ] Wire `postfiat-pqc-provider.test.mjs` into `npm run test:postfiat` and confirm green.
+- [X] Cut `feat/pqc-mvp` branch from `main` in `/home/pfrpc/repos/pftdocs`.
+- [X] Install pinned `@noble/post-quantum` in `package.json`.
+- [X] Implement `src/common/pqc-provider.mjs` exposing `mlKem1024KeyGen`, `mlKem1024Encaps`, `mlKem1024Decaps`, `mlDsa87KeyGen`, `mlDsa87Sign` (pure FIPS 204 `ctx`), `mlDsa87Verify`, `aeadEncrypt`/`aeadDecrypt`, `hkdfSha512`, `hmacSha384`, `scrypt`, `pbkdf2Sha512`, `sha384`, `sha512` (auto-dispatching native `node:crypto` when Node ≥ 24.7, WebCrypto when available, else `@noble/post-quantum`).
+- [X] Implement `src/common/pqc-envelope.mjs` exporting `LPB-v1` helpers (`LP`, `LP16`), `canonicalPublicKeyBundle` + `keyId` (`§3.2`), hybrid/strict detached signatures (`§3.3`), subkeyed `AES-256-GCM` AEAD frame (`§4.1.1`), and `HybridKEM.Encaps`/`Decaps` + inner authenticated envelope (`§4.3.1`–`§4.3.2`).
+- [X] Add `scripts/tests/postfiat-pqc-provider.test.mjs` verifying all §6 hex vectors AND generating real seeded `ML-KEM-1024` + `ML-DSA-87` end-to-end KATs (back-fill real PQ vectors into §6 of the spec).
+- [X] Wire `postfiat-pqc-provider.test.mjs` into `npm run test:postfiat` and confirm green.
 
 ### Lane 0B — Runtime & Edge TLS Prep (1 Ops Agent — Parallel with 0A)
 **Owned files:** `ops/`, `docs/postfiat/DEPLOYMENT.md`
 
-- [ ] Document and test Node.js ≥ 24.7 (`nvm` / systemd unit) compatibility with `pftdocs` server startup and `npm run test:postfiat`.
-- [ ] Prepare additive OpenSSL 3.5+ / Caddy TLS 1.3 PQ reverse-proxy config (`X25519MLKEM768:SecP384r1MLKEM1024:MLKEM1024:X25519`) + aggregate negotiated-group telemetry for `httpUnsafeOrigin`, `httpSafeOrigin`, WebSockets, and self-hosted PFT Nostr relays.
-- [ ] Verify primary-source external references (`§9`: NSA advisory PDF, OpenSSL FIPS / Node 24.7 seeded keygen & `ctx` support) and record results in `docs/postfiat/DEPLOYMENT.md`.
+- [X] Document and test Node.js ≥ 24.7 (`nvm` / systemd unit) compatibility with `pftdocs` server startup and `npm run test:postfiat` *(verified Node 24.8.0 passes native ML-DSA `ctx` gate; 24.7.0 rejected by preflight)*.
+- [X] Prepare additive OpenSSL 3.5+ / Caddy TLS 1.3 PQ reverse-proxy config (`X25519MLKEM768:SecP384r1MLKEM1024:MLKEM1024:X25519`) + aggregate negotiated-group telemetry for `httpUnsafeOrigin`, `httpSafeOrigin`, WebSockets, and self-hosted PFT Nostr relays.
+- [X] Verify primary-source external references (`§9`: NSA advisory PDF, OpenSSL FIPS / Node 24.7 seeded keygen & `ctx` support) and record results in `docs/postfiat/DEPLOYMENT.md`.
 
 ---
 
@@ -182,7 +182,7 @@ flowchart TD
 
 ## Merge & Verification Checklist (Per Wave)
 
-- [ ] Wave 0 merged → `npm run test:postfiat` passes with real `ML-KEM-1024`/`ML-DSA-87` KATs.
+- [X] Wave 0 merged → `npm run test:postfiat` passes with real `ML-KEM-1024`/`ML-DSA-87` KATs.
 - [ ] Wave 1 (4 parallel worktrees: 1A + 1B + 1C + 1D) merged cleanly with zero file conflicts → all new unit tests green.
 - [ ] Wave 2 (3 parallel worktrees: 2E + 2F + 2G) merged → all 3 Rollup bundles built & compressed, `npm run test:postfiat` green.
 - [ ] Wave 3 (2 parallel worktrees: 3H + 3I) merged → all adversarial, 2-editor CDP, live relay, and legacy regression tests green.
