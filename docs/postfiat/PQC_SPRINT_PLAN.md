@@ -77,40 +77,40 @@ flowchart TD
 ### Lane 1A — Server PQ Core (`lib/` Agent)
 **Owned files:** `lib/crypto.js`, `lib/hk-util.js`, `lib/workers/db-worker.js`, `lib/workers/index.js`, `lib/http-worker.js`, `lib/storage/pubkey-registry.js` *(new)*, `scripts/tests/postfiat-pqc-server.test.mjs` *(new)*
 
-- [ ] Implement `lib/storage/pubkey-registry.js`: content-addressed `keyId → canonicalPublicKeyBundle` store enforcing `SHA-384(bundle) === keyId`, `≤ 8 KiB`, 16-active-bundle account cap, retired verification-only stub conversion (never GC'd while account exists), and per-channel `0x02`/`0x03` bundle lifecycle.
-- [ ] Refactor `lib/crypto.js`, `lib/hk-util.js:120-127`, and `lib/workers/db-worker.js:771-842` for suite-dispatched `verifyDetached(bundleSuite, ctx, msg, sig, bundle)` alongside legacy 32 B / 64 B Ed25519.
-- [ ] Add `/block/v2/<blockLocator[0..2]>/<blockLocator>` endpoints with atomic `blockVersion` CAS (`409 Conflict` returning latest block on stale write) and `/block/v2/salt/<saltIndex>` (rate-limited, initial wallet-sig + registration token, modifiable only via `blockAuthBundle`).
-- [ ] Update `lib/hk-util.js:129` to recognize `/4h/`/`/4s/` checkpoints via plaintext `frameType == 0x02` alongside legacy `CHECKPOINT_PATTERN` (`cp|`).
-- [ ] Update `lib/http-worker.js:2068-2114` (`/upload-blob`) to accept `{ keyId, cookie, sig, chunk }` verified via `pubkey_registry` (`ctx = "pftdocs-pqc-v1:upload-cookie"`), keying blob paths by 64-char `keyId` (safe under `NAME_MAX`).
-- [ ] Pass `scripts/tests/postfiat-pqc-server.test.mjs` (CAS `409`, 16-bundle active cap + retired stub verification, `frameType == 0x02` indexing, `/upload-blob` v2, legacy Ed25519 regression).
+- [X] Implement `lib/storage/pubkey-registry.js`: content-addressed `keyId → canonicalPublicKeyBundle` store enforcing `SHA-384(bundle) === keyId`, `≤ 8 KiB`, 16-active-bundle account cap, retired verification-only stub conversion (never GC'd while account exists), and per-channel `0x02`/`0x03` bundle lifecycle.
+- [X] Refactor `lib/crypto.js`, `lib/hk-util.js:120-127`, and `lib/workers/db-worker.js:771-842` for suite-dispatched `verifyDetached(bundleSuite, ctx, msg, sig, bundle)` alongside legacy 32 B / 64 B Ed25519.
+- [X] Add `/block/v2/<blockLocator[0..2]>/<blockLocator>` endpoints with atomic `blockVersion` CAS (`409 Conflict` returning latest block on stale write) and `/block/v2/salt/<saltIndex>` (rate-limited, initial wallet-sig + registration token, modifiable only via `blockAuthBundle`).
+- [X] Update `lib/hk-util.js:129` to recognize `/4h/`/`/4s/` checkpoints via plaintext `frameType == 0x02` alongside legacy `CHECKPOINT_PATTERN` (`cp|`).
+- [X] Update `lib/http-worker.js:2068-2114` (`/upload-blob`) to accept `{ keyId, cookie, sig, chunk }` verified via `pubkey_registry` (`ctx = "pftdocs-pqc-v1:upload-cookie"`), keying blob paths by 64-char `keyId` (safe under `NAME_MAX`).
+- [X] Pass `scripts/tests/postfiat-pqc-server.test.mjs` (CAS `409`, 16-bundle active cap + retired stub verification, `frameType == 0x02` indexing, `/upload-blob` v2, legacy Ed25519 regression).
 
 ### Lane 1B — Nostr Private Share v2 & Directory v2 (Nostr Agent)
 **Owned files:** `src/postfiat/nostr-identity.mjs`, `src/postfiat/nostr-private-share.mjs`, `src/postfiat/live-pad-share.mjs`, `src/postfiat/private-share-workflow.mjs`, `www/common/postfiat-private-share-contacts.js`, `scripts/tests/postfiat-nostr-*.test.mjs`
 
-- [ ] Add epoch-scoped Nostr PQ key derivation (`keyRole = 0x06`: `nostrKemSeed(e)`, `nostrX25519(e)`, `nostrSigMldsa`, `nostrSigEd25519`) in `src/postfiat/nostr-identity.mjs`.
-- [ ] Implement Nostr Inbox Directory v2 (`postfiat-nostr-inbox`, `version: 2`) publishing `pqKeyId`, `kemEpoch`, `canonicalPublicKeyBundle`, `rotationSig` / `rotationChain` (max 8), `walletProof`, and `pqProof`.
-- [ ] Implement local `(walletAddress → pinnedPqKeyId, pinnedBundle)` TOFU pinning, O(1) multi-epoch KEM catch-up via pinned `ML-DSA-87` signing key, hard-fail on missing/v1-downgraded pinned records (`E_PINNED_PQ_KEY_MISSING`), and explicit warning acknowledgment for never-upgraded classical contacts.
-- [ ] Implement `PRIVATE_SHARE_ENVELOPE_VERSION = 2` in `live-pad-share.mjs` and `nostr-private-share.mjs` wrapping the §4.3.2 `HybridKEM` + inner `ML-DSA-87` envelope inside NIP-59 Kind `1059` (with 365-day `(senderKeyId, msgId)` replay cache + clock-skew / `delayed` handling).
-- [ ] Pass all `postfiat-nostr-*.test.mjs` + `postfiat-live-pad-share.test.mjs` + `postfiat-private-share-*.test.*` tests including anti-downgrade and 40 KB Kind `1059` framing tests.
+- [X] Add epoch-scoped Nostr PQ key derivation (`keyRole = 0x06`: `nostrKemSeed(e)`, `nostrX25519(e)`, `nostrSigMldsa`, `nostrSigEd25519`) in `src/postfiat/nostr-identity.mjs`.
+- [X] Implement Nostr Inbox Directory v2 (`postfiat-nostr-inbox`, `version: 2`) publishing `pqKeyId`, `kemEpoch`, `canonicalPublicKeyBundle`, `rotationSig` / `rotationChain` (max 8), `walletProof`, and `pqProof`.
+- [X] Implement local `(walletAddress → pinnedPqKeyId, pinnedBundle)` TOFU pinning, O(1) multi-epoch KEM catch-up via pinned `ML-DSA-87` signing key, hard-fail on missing/v1-downgraded pinned records (`E_PINNED_PQ_KEY_MISSING`), and explicit warning acknowledgment for never-upgraded classical contacts.
+- [X] Implement `PRIVATE_SHARE_ENVELOPE_VERSION = 2` in `live-pad-share.mjs` and `nostr-private-share.mjs` wrapping the §4.3.2 `HybridKEM` + inner `ML-DSA-87` envelope inside NIP-59 Kind `1059` (with 365-day `(senderKeyId, msgId)` replay cache + clock-skew / `delayed` handling).
+- [X] Pass all `postfiat-nostr-*.test.mjs` + `postfiat-live-pad-share.test.mjs` + `postfiat-private-share-*.test.*` tests including anti-downgrade and 40 KB Kind `1059` framing tests.
 
 ### Lane 1C — Task Node Blob v2 & Wallet Root KDF (Wallet/TaskNode Agent)
 **Owned files:** `src/postfiat/wallet-core.mjs`, `src/postfiat/key-registry.mjs`, `scripts/tests/postfiat-wallet-core.test.mjs`, `scripts/tests/postfiat-key-registry.test.mjs`
 
-- [ ] Implement Path A 24-word BIP-39 → `accountWrapKey` (`NAMESPACE`-scoped, zero `secp256k1` input), legacy 12-word offline `legacySalt` hybrid combiner, deterministic `blockLocator` + `blockAuthBundle` (`keyRole = 0x05`), `driveRootSecret` subkey expansion (including optional `0x02` secondary strict keys), and independent erasable `epochKemSeed_e` derivation (`§5.1.1`–`§5.1.5`).
-- [ ] Implement Task Node Blob v2 (`ENC_MLKEM1024_X25519_AES256GCM`, `version: 2`) in `wallet-core.mjs` using §4.1.1 (`frameType = 0x06`, `extraContext = UTF8(sender_key_id)`), `ciphertext_hash_sha384`, §4.3.1 `HybridKEM` per-recipient key wrapping with `sender_key_id` in every wrap AAD, `canonicalRecipientsList`, and `sender_sig` (`ctx = "pftdocs-pqc-v1:tasknode-blob"`). Retain read-only v1 (`ENC_X25519_XCHACHA20P1305`) decrypt.
-- [ ] Update `src/postfiat/key-registry.mjs` for non-colliding PQ key bundle anchoring (`pqk1:<cid-v1>:<pqKeyId>` via `DIDSet` `XLS-40` or `xrp-ledger.toml` `[[ACCOUNTS]]`, leaving `AccountSet.Domain` untouched).
-- [ ] Upgrade local browser wallet vault KDF in `wallet-core.mjs:1737-1810` to `scrypt (N=32768, r=8, p=1)` + `AES-256-GCM` (keeping legacy PBKDF2-SHA256 vault migration readable).
-- [ ] Pass `postfiat-wallet-core.test.mjs` & `postfiat-key-registry.test.mjs` including `secp256k1` static isolation test, `sender_sig` stripping negative test, and epoch-seed erasure test.
+- [X] Implement Path A 24-word BIP-39 → `accountWrapKey` (`NAMESPACE`-scoped, zero `secp256k1` input), legacy 12-word offline `legacySalt` hybrid combiner, deterministic `blockLocator` + `blockAuthBundle` (`keyRole = 0x05`), `driveRootSecret` subkey expansion (including optional `0x02` secondary strict keys), and independent erasable `epochKemSeed_e` derivation (`§5.1.1`–`§5.1.5`).
+- [X] Implement Task Node Blob v2 (`ENC_MLKEM1024_X25519_AES256GCM`, `version: 2`) in `wallet-core.mjs` using §4.1.1 (`frameType = 0x06`, `extraContext = UTF8(sender_key_id)`), `ciphertext_hash_sha384`, §4.3.1 `HybridKEM` per-recipient key wrapping with `sender_key_id` in every wrap AAD, `canonicalRecipientsList`, and `sender_sig` (`ctx = "pftdocs-pqc-v1:tasknode-blob"`). Retain read-only v1 (`ENC_X25519_XCHACHA20P1305`) decrypt.
+- [X] Update `src/postfiat/key-registry.mjs` for non-colliding PQ key bundle anchoring (`pqk1:<cid-v1>:<pqKeyId>` via `DIDSet` `XLS-40` or `xrp-ledger.toml` `[[ACCOUNTS]]`, leaving `AccountSet.Domain` untouched).
+- [X] Upgrade local browser wallet vault KDF in `wallet-core.mjs:1737-1810` to `scrypt (N=32768, r=8, p=1)` + `AES-256-GCM` (keeping legacy PBKDF2-SHA256 vault migration readable).
+- [X] Pass `postfiat-wallet-core.test.mjs` & `postfiat-key-registry.test.mjs` including `secp256k1` static isolation test, `sender_sig` stripping negative test, and epoch-seed erasure test.
 
 ### Lane 1D — `/4h/` URLs, Chunked Files & Native ChainPad PQC (Crypto/Pad Agent)
 **Owned files:** `src/common/common-hash.js`, `www/components/chainpad-crypto/crypto.js`, `www/file/file-crypto.js`, `www/common/sframe-chainpad-netflux-outer.js`, `scripts/tests/postfiat-pqc-pad-file.test.mjs` *(new)*
 
-- [ ] Add `/4h/` (and `/4s/` parser support) 32-byte seed URL formats (`/<4h|4s>/<type>/edit/<editKeyStr>/[p/]`, `/<4h|4s>/<type>/view/<viewKeyStr>/<vkCommit>/[p/]`, `/<4h|4s>/file/<fileKeyStr>/[p/]`) in `src/common/common-hash.js`, preserving `/1/`, `/2/`, and `/3/` hidden hashes.
-- [ ] Implement §4.2.2 password stretching (`scrypt N=32768, r=8, p=1` for `/4h/`; `PBKDF2-SHA-512` 600k for `/4s/`) and §4.2.3 deterministic `ML-DSA-87` / `Ed25519` / `viewSeed` / `chanIdBytes` / `contentKey` / `<vkCommit>` key schedules in `www/components/chainpad-crypto/crypto.js`.
-- [ ] Implement §4.4.1 per-message `ML-DSA-87` (+ `Ed25519`) ChainPad wire frame (`u8(frameType) || LP(aeadFrame) || LP16(msgSig)`, `4,753 B` hybrid overhead) in `createEncryptor`, enforcing constant-time `<vkCommit>` verification before decrypting or rendering.
-- [ ] Wire `SHA-384` patch hashing and `avgSyncMilliseconds = 500` into ChainPad initialization (`sframe-chainpad-netflux-outer.js`) for `/4h/` and `/4s/` channels without modifying `/1/`/`/2/` `SHA-256` behavior.
-- [ ] Implement §4.1.2 plaintext-header (`34 B`) chunked `AES-256-GCM` encryption/decryption in `www/file/file-crypto.js` with per-chunk `isFinal` AAD and whole-blob `SHA-384` digest output.
-- [ ] Pass `scripts/tests/postfiat-pqc-pad-file.test.mjs` (all §6 vectors, viewer `<vkCommit>` substitution failure, two-editor native `ChainPad.js` concurrent-merge test, chunked file truncation/reordering negative tests, `/1/`–`/3/` regression).
+- [X] Add `/4h/` (and `/4s/` parser support) 32-byte seed URL formats (`/<4h|4s>/<type>/edit/<editKeyStr>/[p/]`, `/<4h|4s>/<type>/view/<viewKeyStr>/<vkCommit>/[p/]`, `/<4h|4s>/file/<fileKeyStr>/[p/]`) in `src/common/common-hash.js`, preserving `/1/`, `/2/`, and `/3/` hidden hashes.
+- [X] Implement §4.2.2 password stretching (`scrypt N=32768, r=8, p=1` for `/4h/`; `PBKDF2-SHA-512` 600k for `/4s/`) and §4.2.3 deterministic `ML-DSA-87` / `Ed25519` / `viewSeed` / `chanIdBytes` / `contentKey` / `<vkCommit>` key schedules in `www/components/chainpad-crypto/crypto.js`.
+- [X] Implement §4.4.1 per-message `ML-DSA-87` (+ `Ed25519`) ChainPad wire frame (`u8(frameType) || LP(aeadFrame) || LP16(msgSig)`, `4,753 B` hybrid overhead) in `createEncryptor`, enforcing constant-time `<vkCommit>` verification before decrypting or rendering.
+- [X] Wire `SHA-384` patch hashing and `avgSyncMilliseconds = 500` into ChainPad initialization (`sframe-chainpad-netflux-outer.js`) for `/4h/` and `/4s/` channels without modifying `/1/`/`/2/` `SHA-256` behavior.
+- [X] Implement §4.1.2 plaintext-header (`34 B`) chunked `AES-256-GCM` encryption/decryption in `www/file/file-crypto.js` with per-chunk `isFinal` AAD and whole-blob `SHA-384` digest output.
+- [X] Pass `scripts/tests/postfiat-pqc-pad-file.test.mjs` (all §6 vectors, viewer `<vkCommit>` substitution failure, two-editor native `ChainPad.js` concurrent-merge test, chunked file truncation/reordering negative tests, `/1/`–`/3/` regression).
 
 ---
 
@@ -183,6 +183,6 @@ flowchart TD
 ## Merge & Verification Checklist (Per Wave)
 
 - [X] Wave 0 merged → `npm run test:postfiat` passes with real `ML-KEM-1024`/`ML-DSA-87` KATs.
-- [ ] Wave 1 (4 parallel worktrees: 1A + 1B + 1C + 1D) merged cleanly with zero file conflicts → all new unit tests green.
+- [X] Wave 1 (4 parallel worktrees: 1A + 1B + 1C + 1D) merged cleanly with zero file conflicts → all new unit tests green.
 - [ ] Wave 2 (3 parallel worktrees: 2E + 2F + 2G) merged → all 3 Rollup bundles built & compressed, `npm run test:postfiat` green.
 - [ ] Wave 3 (2 parallel worktrees: 3H + 3I) merged → all adversarial, 2-editor CDP, live relay, and legacy regression tests green.

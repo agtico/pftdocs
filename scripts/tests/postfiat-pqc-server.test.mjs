@@ -167,7 +167,7 @@ async function serve(t) {
 const blockUrl = '/block/v2/' + locator.slice(0, 2) + '/' + locator;
 function block(key, ver) {
     const frame = aead(key.bundleSuite, 5, locator, 'wrapped block', u64(ver));
-    const sig = key.sign('login-block-v2', concatBytes(u8(key.bundleSuite), LP(locator), u64(ver), LP(frame)));
+    const sig = key.sign('login-block', concatBytes(u8(key.bundleSuite), LP(locator), u64(ver), LP(frame)));
     return { blockVersion: ver, aeadFrame: b64(frame), blockAuthBundle: key.bundle, sig: b64(sig) };
 }
 test('HTTP block pins its author, authenticates reads, and serializes competing CAS writes', async t => {
@@ -179,7 +179,7 @@ test('HTTP block pins its author, authenticates reads, and serializes competing 
     assert.equal((await request(blockUrl)).status, 403);
     const timestamp = Date.now();
     const headers = { 'X-PQC-Timestamp': String(timestamp), 'X-PQC-Signature':
-        b64(auth.sign('login-block-v2', concatBytes(LP('GET'), LP(locator), u64(timestamp)))) };
+        b64(auth.sign('login-block', concatBytes(LP('GET'), LP(locator), u64(timestamp)))) };
     assert.deepEqual((await request(blockUrl, 'GET', undefined, headers)).body, first);
     const next = [block(auth, 2), block(auth, 2)];
     const writes = await Promise.all(next.map(record => request(blockUrl, 'PUT', record)));

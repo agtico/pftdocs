@@ -136,10 +136,10 @@ test('Nostr inbox KDF binds both KEM keys to the epoch and keeps signing keys st
         const seed = hkdfSync('sha512', root, Buffer.alloc(32), info, length);
         return keygen(new Uint8Array(seed)).publicKey;
     };
-    assert.deepEqual(first.bundle.pkMlkem1024, expectedKey(inputs.nostrKemRoot, 'mlkem-seed', true, 64, mlKem1024KeyGen));
-    assert.deepEqual(first.bundle.pkX25519, expectedKey(inputs.nostrKemRoot, 'x25519', true, 32, x25519KeyGen));
-    assert.deepEqual(first.bundle.pkMldsa87, expectedKey(inputs.nostrSigRoot, 'mldsa-seed', false, 32, mlDsa87KeyGen));
-    assert.deepEqual(first.bundle.pkEd25519, expectedKey(inputs.nostrSigRoot, 'ed25519', false, 32, ed25519KeyGen));
+    assert.deepEqual(first.bundle.pkMlkem1024, expectedKey(inputs.nostrKemRoot, 'mlkem1024-seed', true, 64, mlKem1024KeyGen));
+    assert.deepEqual(first.bundle.pkX25519, expectedKey(inputs.nostrKemRoot, 'x25519-seed', true, 32, x25519KeyGen));
+    assert.deepEqual(first.bundle.pkMldsa87, expectedKey(inputs.nostrSigRoot, 'mldsa87-seed', false, 32, mlDsa87KeyGen));
+    assert.deepEqual(first.bundle.pkEd25519, expectedKey(inputs.nostrSigRoot, 'ed25519-seed', false, 32, ed25519KeyGen));
 });
 
 const keysFor = (epoch, signingSeed = epoch, suite = 1) => deriveNostrPqKeys({

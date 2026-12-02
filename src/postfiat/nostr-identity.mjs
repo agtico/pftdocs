@@ -465,10 +465,10 @@ export function deriveNostrPqKeys({ nostrSigRoot, nostrKemRoot, kemEpoch, bundle
         try { return keyGen(seed); } finally { seed.fill(0); }
     };
     const empty = new Uint8Array();
-    const kem = derive(nostrKemRoot, 'mlkem-seed', epoch, 64, mlKem1024KeyGen);
-    const sig = derive(nostrSigRoot, 'mldsa-seed', empty, 32, mlDsa87KeyGen);
-    const x = bundleSuite === 1 && derive(nostrKemRoot, 'x25519', epoch, 32, x25519KeyGen);
-    const ed = bundleSuite === 1 && derive(nostrSigRoot, 'ed25519', empty, 32, ed25519KeyGen);
+    const kem = derive(nostrKemRoot, 'mlkem1024-seed', epoch, 64, mlKem1024KeyGen);
+    const sig = derive(nostrSigRoot, 'mldsa87-seed', empty, 32, mlDsa87KeyGen);
+    const x = bundleSuite === 1 && derive(nostrKemRoot, 'x25519-seed', epoch, 32, x25519KeyGen);
+    const ed = bundleSuite === 1 && derive(nostrSigRoot, 'ed25519-seed', empty, 32, ed25519KeyGen);
     const canonicalPublicKeyBundle = encodePublicKeyBundle({
         keyRole: KEY_ROLES.NOSTR_SHARE, bundleSuite,
         pkMlkem1024: kem.publicKey, pkMldsa87: sig.publicKey,
