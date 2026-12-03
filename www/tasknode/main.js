@@ -31,7 +31,7 @@ define([
             }
 
             var capabilityHash = window.location.hash;
-            var capabilityPattern = new RegExp('^#\\/[0-9]+\\/' + documentType + '\\/(?:edit|view)\\/[A-Za-z0-9+/_=-]+\\/$');
+            var capabilityPattern = new RegExp('^#\\/(?:[0-9]+|4[hs])\\/' + documentType + '\\/(?:edit|view)\\/[A-Za-z0-9+/_=-]+\\/$');
             if (action === 'open' && !capabilityPattern.test(capabilityHash || '')) {
                 throw new Error('Invalid PFDocs document capability.');
             }

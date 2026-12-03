@@ -608,6 +608,21 @@ define([
             toPublish[Constants.userHashKey] = res.userHash;
             toPublish.edPublic = RT.proxy.edPublic;
 
+            if (upgrade) {
+                var doneV2 = waitFor();
+                upgrade(toPublish).then(function (session) {
+                    LocalStore.pqcLogin(res.userHash, uname, session.metadata, isWalletAuth, function () {
+                        waitFor.abort();
+                        cb(void 0, res);
+                    });
+                }).catch(function (err) {
+                    console.error(err);
+                    waitFor.abort();
+                    cb(err && (err.code || err.message) || err);
+                });
+                return void doneV2;
+            }
+
             // FIXME We currently can't create an account with OTP by default
             // NOTE If we ever want to do that for SSO accounts it will require major changes
             //      because writeLoginBlock only supports one type of authentication at a time

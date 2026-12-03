@@ -18,9 +18,9 @@
     "rawBytes": 1247075
   },
   "/login/postfiat-login-bundle.js": {
-    "brBytes": 446863,
-    "gzBytes": 492717,
-    "integrity": "sha384-FWs9A7Ys9RVOCDO/KAjwKtyNrDUQmOKk+zSrUQtalB6CQJiG03dvFaA5XIVE83V1",
-    "rawBytes": 2143578
+    "brBytes": 447172,
+    "gzBytes": 493106,
+    "integrity": "sha384-+zUpMS/zSQOt/MVcFSd+SQkptXtiIePVclip0j7tAPolhniS9kuQdswtEXgduvP8",
+    "rawBytes": 2145430
   }
 }

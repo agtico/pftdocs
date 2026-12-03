@@ -188,11 +188,17 @@ define([
                 'optional!/api/instance',
                 '/common/pad-types.js',
                 '/form/command-handler.js',
+                '/common/postfiat-pqc.bundle.js',
                 '/common/postfiat-wallet-core.bundle.js'
             ], waitFor(function (_CpNfOuter, _Cryptpad, _Crypto, _Cryptget, _SFrameChannel,
             _SecureIframe, _UnsafeIframe, _OOIframe, _Notifier, _Hash, _Util, _Realtime, _Notify,
             _Constants, _Feedback, _LocalStore, _Block, _Cache, _AppConfig, /* _Test,*/ _UserObject,
             _Instance, _PadTypes, _Handler) {
+                if (typeof window !== 'undefined' && window.PostFiatPqc) {
+                    if (typeof _Hash.setPqcRuntime === 'function') { _Hash.setPqcRuntime(window.PostFiatPqc); }
+                    if (typeof _Crypto.setPqcRuntime === 'function') { _Crypto.setPqcRuntime(window.PostFiatPqc); }
+                    if (typeof _CpNfOuter.setPqcRuntime === 'function') { _CpNfOuter.setPqcRuntime(window.PostFiatPqc); }
+                }
                 CpNfOuter = _CpNfOuter;
                 Cryptpad = _Cryptpad;
                 Crypto = Utils.Crypto = _Crypto;
@@ -398,11 +404,45 @@ define([
 		                                    error: 'POSTFIAT_SHARE_WORKFLOW_UNAVAILABLE'
 		                                });
 		                            }
-		                            getPostFiatWalletSession().then(function (session) {
-		                                var pftl = ApiConfig.postFiat && ApiConfig.postFiat.pftl || {};
-		                                if (action === 'BUILD_OWN_NOSTR_INBOX_DIRECTORY') {
-		                                    return ShareWorkflow.buildOwnNostrInboxDirectory({
-		                                        mnemonic: session.mnemonic,
+	                            getPostFiatWalletSession().then(function (session) {
+	                                var pftl = ApiConfig.postFiat && ApiConfig.postFiat.pftl || {};
+	                                var deriveSessionNostrPqKeys = function () {
+	                                    if (!ShareWorkflow || typeof ShareWorkflow.deriveNostrPqKeys !== 'function' ||
+	                                            !Core || typeof Core.deriveAccountWrapKeyPathA !== 'function' ||
+	                                            typeof Core.deriveDriveRootSubkeys !== 'function' ||
+	                                            typeof Core.deriveEpochKemSubkeys !== 'function') {
+	                                        return undefined;
+	                                    }
+	                                    try {
+	                                        var wrap = Core.deriveAccountWrapKeyPathA({
+	                                            mnemonic: session.mnemonic,
+	                                            walletAddress: session.wallet.address
+	                                        });
+	                                        var rootSubkeys = Core.deriveDriveRootSubkeys({
+	                                            driveRootSecret: wrap.accountWrapKey,
+	                                            walletAddress: session.wallet.address
+	                                        });
+	                                        var kemEpoch = Number(data.kemEpoch || 1) || 1;
+	                                        var kemSubkeys = Core.deriveEpochKemSubkeys({
+	                                            epochKemSeed: wrap.accountWrapKey,
+	                                            epoch: kemEpoch,
+	                                            walletAddress: session.wallet.address
+	                                        });
+	                                        return ShareWorkflow.deriveNostrPqKeys({
+	                                            nostrSigRoot: rootSubkeys.nostrSigRoot,
+	                                            nostrKemRoot: kemSubkeys.nostrKemRoot,
+	                                            kemEpoch: kemEpoch
+	                                        });
+	                                    } catch (err) {
+	                                        console.warn('Unable to derive session Nostr PQ keys:', err);
+	                                        return undefined;
+	                                    }
+	                                };
+	                                var sessionPqKeys = data.pqKeys || data.senderPqKeys || data.recipientPqKeys || deriveSessionNostrPqKeys();
+	                                if (action === 'BUILD_OWN_NOSTR_INBOX_DIRECTORY') {
+	                                    return ShareWorkflow.buildOwnNostrInboxDirectory({
+	                                        mnemonic: session.mnemonic,
+	                                        pqKeys: sessionPqKeys,
 	                                        postFiatConfig: ApiConfig.postFiat,
 	                                        fallbackRelays: data.fallbackRelays,
 	                                        origin: data.origin
@@ -411,6 +451,7 @@ define([
 	                                if (action === 'PUBLISH_OWN_NOSTR_INBOX_DIRECTORY') {
 	                                    return ShareWorkflow.publishOwnNostrInboxDirectory({
 	                                        mnemonic: session.mnemonic,
+	                                        pqKeys: sessionPqKeys,
 	                                        postFiatConfig: ApiConfig.postFiat,
 	                                        fallbackRelays: data.fallbackRelays,
 	                                        relayUrls: data.relayUrls,
@@ -421,6 +462,9 @@ define([
 	                                if (action === 'PUBLISH_LIVE_PAD_PRIVATE_SHARE') {
 	                                    return ShareWorkflow.publishLivePadPrivateShare({
 	                                        senderMnemonic: session.mnemonic,
+	                                        senderPqKeys: sessionPqKeys,
+	                                        includeSenderBundle: data.includeSenderBundle === true,
+	                                        allowClassicalFallback: data.allowClassicalFallback === true,
 	                                        recipientDirectory: data.recipientDirectory,
 	                                        postFiatConfig: ApiConfig.postFiat,
 	                                        fallbackRelays: data.fallbackRelays,
@@ -429,9 +473,9 @@ define([
 	                                        href: data.href,
 	                                        title: data.title,
 	                                        mode: data.mode,
-		                                        timeoutMs: data.timeoutMs
-		                                    });
-		                                }
+	                                        timeoutMs: data.timeoutMs
+	                                    });
+	                                }
 		                                if (action === 'PUBLISH_PEER_CHAT_MESSAGE') {
 		                                    return ShareWorkflow.publishPeerChatMessage({
 		                                        senderMnemonic: session.mnemonic,
@@ -481,6 +525,7 @@ define([
 		                                if (action === 'FETCH_AND_OPEN_LIVE_PAD_PRIVATE_SHARES') {
 		                                    return ShareWorkflow.fetchAndOpenLivePadPrivateShares({
 		                                        recipientMnemonic: session.mnemonic,
+		                                        recipientPqKeys: sessionPqKeys,
 	                                        relayUrls: data.relayUrls,
 	                                        postFiatConfig: ApiConfig.postFiat,
 	                                        fallbackRelays: data.fallbackRelays,
@@ -1442,6 +1487,7 @@ define([
                         additionalPriv.newSharedFolder = window.CryptPad_newSharedFolder;
                     }
                     if (Utils.Constants.criticalApps.indexOf(parsed.type) === -1 &&
+                            !(parsed.type === 'app' && ApiConfig && ApiConfig.postFiat) &&
                             !Utils.PadTypes.isAvailable(parsed.type)) {
                         additionalPriv.disabledApp = true;
                     }
@@ -2884,6 +2930,10 @@ define([
                     rtConfig.metadata = {
                         validateKey: secret.keys.validateKey
                     };
+                    if (secret.keys.isPqc) {
+                        rtConfig.metadata.validateKeyBundle = secret.keys.validateKeyBundleBase64 || secret.keys.validateKey;
+                        rtConfig.metadata.suite = secret.suite;
+                    }
                 }
                 if (cfg.integration) {
                     rtConfig.metadata = rtConfig.metadata || {};
@@ -2895,6 +2945,10 @@ define([
                 var cpNfCfg = {
                     sframeChan: sframeChan,
                     channel: secret.channel,
+                    version: secret.version,
+                    suite: secret.suite,
+                    vkCommit: secret.vkCommit || (secret.keys && secret.keys.vkCommit) || undefined,
+                    validateKeyBundle: (secret.keys && (secret.keys.validateKeyBundleBase64 || secret.keys.validateKey)) || undefined,
                     versionHash: cfg.type !== 'oo' && parsed.hashData && parsed.hashData.versionHash,
                     padRpc: Cryptpad.padRpc,
                     validateKey: secret.keys.validateKey || undefined,
@@ -2962,9 +3016,12 @@ define([
                 if (!isNewFile || rtStarted) { return; }
                 let feedbackKey = 'APP_' + parsed.type.toUpperCase() + '_CREATE';
                 Utils.Feedback.send(feedbackKey);
-                // Create a new hash
+                // Create a new hash (default to post-quantum /4h/ when PQC runtime is loaded)
                 password = data.password;
-                var newHash = Utils.Hash.createRandomHash(parsed.type, password);
+                var newHash = (typeof window !== 'undefined' && window.PostFiatPqc &&
+                        typeof Utils.Hash.createRandomPqcHash === 'function')
+                    ? Utils.Hash.createRandomPqcHash(parsed.type, password, '4h')
+                    : Utils.Hash.createRandomHash(parsed.type, password);
                 secret = Utils.secret = Utils.Hash.getSecrets(parsed.type, newHash, password);
                 Utils.crypto = Utils.Crypto.createEncryptor(Utils.secret.keys);
 
@@ -3003,6 +3060,10 @@ define([
                     rtConfig.metadata.expire = data.expire;
                 }
                 rtConfig.metadata.validateKey = (secret.keys && secret.keys.validateKey) || undefined;
+                if (secret.keys && secret.keys.isPqc) {
+                    rtConfig.metadata.validateKeyBundle = secret.keys.validateKeyBundleBase64 || secret.keys.validateKey;
+                    rtConfig.metadata.suite = secret.suite;
+                }
 
                 Utils.rtConfig = rtConfig;
                 var templatePw;

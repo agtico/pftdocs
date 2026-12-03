@@ -55,13 +55,13 @@ test('Post Fiat app CSP allows wallet decryption WebAssembly', () => {
     assert.doesNotMatch(csp, /script-src[^;]+'unsafe-inline'/u);
 });
 
-test('wallet login and registration routes use the Post Fiat WebAssembly CSP', () => {
+test('wallet login, registration, and outer editor routes use the Post Fiat WebAssembly CSP', () => {
     const worker = require('node:fs').readFileSync(
         require('node:path').join(__dirname, '../../lib/http-worker.js'),
         'utf8'
     );
 
-    assert.match(worker, /\(\?:app\|login\|register\)/u);
+    assert.match(worker, /\(\?:app\|login\|register\|pad\|code\|sheet\|/u);
 });
 
 const www = Path.resolve(__dirname, '../../www');

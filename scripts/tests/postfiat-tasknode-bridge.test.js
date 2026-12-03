@@ -252,3 +252,18 @@ test('editor readiness waits for the outer receiver and actual editor initializa
     assert.ok(frameworkSource.indexOf('common.notifyTaskNodeReady()') > frameworkSource.indexOf('evOnReady.fire(newPad)'));
     assert.ok(onlyOfficeSource.indexOf('common.notifyTaskNodeReady()') > onlyOfficeSource.indexOf('const onDocumentReady ='));
 });
+
+test('Task Node PQC /4h/ & /4s/ capabilities, Cryptget cache isolation, and SharedWorker PQC chat are wired', () => {
+    const cryptgetSource = fs.readFileSync(path.join(root, 'src/common/cryptget.js'), 'utf8');
+    const workerBundle = fs.readFileSync(path.join(root, 'www/common/worker.bundle.min.js'), 'utf8');
+    const appInner = fs.readFileSync(path.join(root, 'www/app/inner.js'), 'utf8');
+    const copyComponents = fs.readFileSync(path.join(root, 'scripts/copy-components.js'), 'utf8');
+    assert.ok(source.includes("'^#\\\\/(?:[0-9]+|4[hs])\\\\/'"));
+    assert.ok(outerSource.includes("'/common/postfiat-pqc.bundle.js'"));
+    assert.ok(outerSource.includes("Utils.Hash.createRandomPqcHash(parsed.type, password, '4h')"));
+    assert.ok(outerSource.includes("!(parsed.type === 'app' && ApiConfig && ApiConfig.postFiat)"));
+    assert.ok(cryptgetSource.includes('Cache: (isPqc || opt.noCache) ? undefined : Cache'));
+    assert.ok(workerBundle.includes('createPqcEncryptor'));
+    assert.ok(appInner.includes("id: 'pft-rotate-kem-btn'"));
+    assert.ok(copyComponents.includes('preservedCryptoPath'));
+});

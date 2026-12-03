@@ -54,8 +54,17 @@ Fse.rmSync(oldComponentsPath, { recursive: true, force: true });
     }
     const source = Path.join("node_modules", s);
     const destination = Path.join(componentsPath, l);
+    // Preserve Post Fiat's tracked PQC-patched chainpad-crypto/crypto.js
+    // across Docker/CI `npm run install:components` runs.
+    const preservedCryptoPath = l === "chainpad-crypto" ? Path.join(destination, "crypto.js") : null;
+    const preservedCrypto = preservedCryptoPath && Fs.existsSync(preservedCryptoPath)
+        ? Fs.readFileSync(preservedCryptoPath)
+        : null;
     Fs.rmSync(destination, { recursive: true, force: true });
     Fs.cpSync(source, destination, { recursive: true });
+    if (preservedCrypto) {
+        Fs.writeFileSync(preservedCryptoPath, preservedCrypto);
+    }
     if (l === "ckeditor") {
         [
             "samples",

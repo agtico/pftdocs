@@ -126,7 +126,12 @@ const factory = (Util, Constants, Crypto) => {
             }
 
 
-            if (!chan.encryptor) { chan.encryptor = Crypto.createEncryptor(secret.keys); }
+            if (!chan.encryptor) {
+                var encKeys = (secret.keys && secret.keys.isPqc)
+                    ? Object.assign({}, secret.keys, { channelId: channel, chanIdHex: channel })
+                    : secret.keys;
+                chan.encryptor = Crypto.createEncryptor(encKeys);
+            }
 
             wc.on('join', function () {
                 sendOurCursors(ctx, chan);
@@ -153,6 +158,7 @@ const factory = (Util, Constants, Crypto) => {
             chan.wc = wc;
             chan.sendMsg = function (msg, cb) {
                 cb = cb || function () {};
+                if (!chan.encryptor || typeof chan.encryptor.encrypt !== 'function') { return void cb(); }
                 var cmsg = chan.encryptor.encrypt(msg);
                 wc.bcast(cmsg).then(function () {
                     cb();

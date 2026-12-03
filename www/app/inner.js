@@ -4389,9 +4389,9 @@ define([
             kemState: kemState,
             nowMs: Date.now()
         }) : null;
-        var rotateBtn = button('pft-primary-button#pft-rotate-kem-btn',
+        var rotateBtn = button('pft-primary-button',
             APP.kemRotationRunning ? 'Rotating...' : 'Rotate KEM Keys', 'refresh',
-            (!walletAddress || APP.kemRotationRunning) ? { disabled: 'disabled' } : {});
+            Object.assign({ id: 'pft-rotate-kem-btn' }, (!walletAddress || APP.kemRotationRunning) ? { disabled: 'disabled' } : {}));
         $(rotateBtn).on('click', function () {
             executeKemRotation(true);
         });

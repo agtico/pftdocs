@@ -1198,16 +1198,23 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
         if (secret.keys.cryptKey) {
             secret.keys.cryptKey = convertToUint8(secret.keys.cryptKey);
         }
-        var encryptor = Crypto.createEncryptor(secret.keys);
-        var vKey = (secret.keys && secret.keys.validateKey) || ctx.validateKeys[secret.channel];
+        var isPqcPad = Boolean(secret.keys && secret.keys.isPqc);
+        var encKeys = isPqcPad
+            ? Object.assign({}, secret.keys, { channelId: chanId, chanIdHex: chanId })
+            : secret.keys;
+        var encryptor = Crypto.createEncryptor(encKeys);
+        var vKey = (secret.keys && (secret.keys.validateKeyBundleBase64 || secret.keys.validateKey)) || ctx.validateKeys[secret.channel];
         var chanData = {
             padChan: data.secret && data.secret.channel,
-            readOnly: typeof(secret.keys) === "object" && !secret.keys.validateKey,
+            readOnly: isPqcPad
+                ? !secret.keys.skMldsa87
+                : (typeof(secret.keys) === "object" && !secret.keys.validateKey),
             encryptor: encryptor,
             channel: data.channel,
             isPadChat: true,
             decrypt: function (msg) {
-                return encryptor.decrypt(msg, vKey);
+                var activeVKey = vKey || (secret.channel && ctx.validateKeys[secret.channel]);
+                return encryptor.decrypt(msg, activeVKey);
             },
             clients: [clientId],
             onReady: cb
@@ -1243,11 +1250,17 @@ const factory = (Crypto, Hash, Util, Realtime, Messaging,
         if (secret.keys.cryptKey) {
             secret.keys.cryptKey = convertToUint8(secret.keys.cryptKey);
         }
-        var encryptor = Crypto.createEncryptor(secret.keys);
-        var vKey = (secret.keys && secret.keys.validateKey) || chatData.validateKey;
+        var isPqcTeam = Boolean(secret.keys && secret.keys.isPqc);
+        var teamEncKeys = isPqcTeam
+            ? Object.assign({}, secret.keys, { channelId: chanId, chanIdHex: chanId })
+            : secret.keys;
+        var encryptor = Crypto.createEncryptor(teamEncKeys);
+        var vKey = (secret.keys && (secret.keys.validateKeyBundleBase64 || secret.keys.validateKey)) || chatData.validateKey;
         var chanData = {
             teamId: data.teamId,
-            readOnly: typeof(secret.keys) === "object" && !secret.keys.validateKey,
+            readOnly: isPqcTeam
+                ? !secret.keys.skMldsa87
+                : (typeof(secret.keys) === "object" && !secret.keys.validateKey),
             encryptor: encryptor,
             channel: chanId,
             isTeamChat: true,

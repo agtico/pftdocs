@@ -358,8 +358,11 @@ define([
                 uname: wallet.address,
                 passwd: '',
                 shouldImport: shouldImport,
+                core: Core,
+                pqc: window.PostFiatPqc,
                 walletAuth: {
                     address: wallet.address,
+                    mnemonic: wallet.mnemonic,
                     publicKey: signed.publicKey,
                     signature: signed.signature,
                     message: message,

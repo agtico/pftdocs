@@ -53,6 +53,8 @@ define([
         return new Blob([ content ], { type: 'text/plain;charset=utf-8' });
     };
     module.setValueAndCursor = function (editor, oldDoc, remoteDoc) {
+        oldDoc = typeof oldDoc === 'string' ? oldDoc : '';
+        remoteDoc = typeof remoteDoc === 'string' ? remoteDoc : '';
         editor._noCursorUpdate = true;
         var scroll = editor.getScrollInfo();
         //get old cursor here

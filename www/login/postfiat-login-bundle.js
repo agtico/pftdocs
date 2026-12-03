@@ -27273,12 +27273,34 @@ var factory = function (Nacl, NaclUtil) {
      * Enforces constant-time <vkCommit> pinning and signature verification
      * BEFORE decrypting any frame (never honours skipCheck).
      */
+    var normalizeUint8 = function (val) {
+        if (!val) { return val; }
+        if (val instanceof Uint8Array) { return val; }
+        if (ArrayBuffer.isView(val)) {
+            return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+        }
+        if (Array.isArray(val)) {
+            return Uint8Array.from(val);
+        }
+        if (typeof val === 'object') {
+            var keys = Object.keys(val);
+            if (keys.length && Object.prototype.hasOwnProperty.call(val, '0')) {
+                var u = new Uint8Array(keys.length);
+                for (var i = 0; i < keys.length; i++) {
+                    u[i] = val[i];
+                }
+                return u;
+            }
+        }
+        return val;
+    };
+
     var createPqcEncryptor = Crypto.createPqcEncryptor = function (input) {
         var pqc = requirePqcRuntime();
         if (!input || typeof input !== 'object') {
             throw new Error('NO_DECRYPTION_KEY_PROVIDED');
         }
-        var contentKey = input.contentKey || input.cryptKey;
+        var contentKey = normalizeUint8(input.contentKey || input.cryptKey);
         if (!contentKey) {
             throw new Error('NO_DECRYPTION_KEY_PROVIDED');
         }
@@ -27289,9 +27311,13 @@ var factory = function (Nacl, NaclUtil) {
             throw new Error('NO_CHANNEL_ID_PROVIDED');
         }
         var vkCommit = input.vkCommit;
-        var defaultValidateKeyBundle = input.validateKeyBundle
+        var skMldsa87 = normalizeUint8(input.skMldsa87);
+        var skEd25519 = normalizeUint8(input.skEd25519);
+        var defaultValidateKeyBundle = normalizeUint8(
+            input.validateKeyBundle
             || input.validateKeyBundleBase64
-            || input.validateKey;
+            || input.validateKey
+        );
 
         var out = {
             isPqc: true,
@@ -27300,7 +27326,7 @@ var factory = function (Nacl, NaclUtil) {
             channelId: channelId,
             vkCommit: vkCommit,
             verifyValidateKeyBundle: function (validateKeyBundle) {
-                var bundleToCheck = validateKeyBundle || defaultValidateKeyBundle;
+                var bundleToCheck = normalizeUint8(validateKeyBundle) || defaultValidateKeyBundle;
                 if (vkCommit) {
                     return pqc.verifyVkCommit({
                         validateKeyBundle: bundleToCheck,
@@ -27312,15 +27338,15 @@ var factory = function (Nacl, NaclUtil) {
             },
         };
 
-        if (input.skMldsa87) {
+        if (skMldsa87) {
             out.encryptBytes = function (msg, opts) {
                 opts = opts || {};
                 return pqc.sealChainpadFrame({
                     suiteId: suite,
                     channelId: channelId,
                     contentKey: contentKey,
-                    skMldsa87: input.skMldsa87,
-                    skEd25519: input.skEd25519,
+                    skMldsa87: skMldsa87,
+                    skEd25519: skEd25519,
                     plaintext: msg,
                     frameType: opts.frameType,
                     salt: opts.salt,
@@ -27334,7 +27360,7 @@ var factory = function (Nacl, NaclUtil) {
 
         out.decryptBytes = function (frame, validateKeyBundle) {
             var resolvedBundle = (validateKeyBundle && typeof validateKeyBundle !== 'boolean')
-                ? validateKeyBundle
+                ? normalizeUint8(validateKeyBundle)
                 : defaultValidateKeyBundle;
             return pqc.openChainpadFrame({
                 frame: frame,
@@ -29157,8 +29183,11 @@ define("/login/main.js", [
                 uname: wallet.address,
                 passwd: '',
                 shouldImport: shouldImport,
+                core: Core,
+                pqc: window.PostFiatPqc,
                 walletAuth: {
                     address: wallet.address,
+                    mnemonic: wallet.mnemonic,
                     publicKey: signed.publicKey,
                     signature: signed.signature,
                     message: message,
@@ -35389,6 +35418,21 @@ define("/common/common-login.js", [
             var toPublish = {};
             toPublish[Constants.userHashKey] = res.userHash;
             toPublish.edPublic = RT.proxy.edPublic;
+
+            if (upgrade) {
+                var doneV2 = waitFor();
+                upgrade(toPublish).then(function (session) {
+                    LocalStore.pqcLogin(res.userHash, uname, session.metadata, isWalletAuth, function () {
+                        waitFor.abort();
+                        cb(void 0, res);
+                    });
+                }).catch(function (err) {
+                    console.error(err);
+                    waitFor.abort();
+                    cb(err && (err.code || err.message) || err);
+                });
+                return void doneV2;
+            }
 
             // FIXME We currently can't create an account with OTP by default
             // NOTE If we ever want to do that for SSO accounts it will require major changes
@@ -43268,6 +43312,10 @@ var factory = function (Netflux, Nacl, NaclUtil) {
         var msgOut = function(msg, curvePublic) {
             if (readOnly) { return; }
             try {
+                if (Crypto && Crypto.isPqc) {
+                    var frameType = msg.indexOf('[4') === 0 ? 0x02 : 0x01;
+                    return Crypto.encrypt(msg, { frameType: frameType });
+                }
                 var cmsg = Crypto.encrypt(msg, curvePublic);
                 if (msg.indexOf('[4') === 0) {
                     var id = '';

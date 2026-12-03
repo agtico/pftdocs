@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import path from 'node:path';
 import {nodeResolve} from "@rollup/plugin-node-resolve"
 import commonjs from '@rollup/plugin-commonjs';
 //import builtins from 'rollup-plugin-node-builtins';
@@ -10,6 +11,16 @@ import terser from '@rollup/plugin-terser';
 import json from '@rollup/plugin-json';
 
 //import nodePolyfills from 'rollup-plugin-polyfill-node';
+
+const postFiatLocalComponents = {
+    name: 'postfiat-local-components',
+    resolveId(source) {
+        if (source === 'chainpad-crypto') {
+            return path.resolve('www/components/chainpad-crypto/crypto.js');
+        }
+        return null;
+    }
+};
 
 export default {
     //input: "./_src/worker/index.ts",
@@ -40,6 +51,7 @@ export default {
     }],
     preserveSymlinks: true,
     plugins: [
+        postFiatLocalComponents,
         json(),
         typescript(),
         //builtins(),

@@ -81,6 +81,7 @@ const factory = (Crypto, CPNetflux, Netflux, Util,
             secret = hash;
         }
         if (!secret.keys) { secret.keys = secret.key; } // support old hashses
+        var isPqc = Boolean(secret.keys && secret.keys.isPqc);
         var config = {
             websocketURL: NetConfig.getWebsocketURL(opt.origin),
             channel: secret.channel,
@@ -88,8 +89,18 @@ const factory = (Crypto, CPNetflux, Netflux, Util,
             crypto: Crypto.createEncryptor(secret.keys),
             logLevel: 0,
             initialState: opt.initialState,
-            Cache: Cache
+            // Never write decrypted plaintext from Cryptget into the shared
+            // ciphertext IndexedDB cache (especially on /4h/ & /4s/ PQC channels
+            // where fail-closed verification rejects plaintext cache entries).
+            Cache: (isPqc || opt.noCache) ? undefined : Cache
         };
+        if (isPqc) {
+            config.metadata = Object.assign({}, opt.metadata || {}, {
+                validateKey: secret.keys.validateKey,
+                validateKeyBundle: secret.keys.validateKeyBundleBase64 || secret.keys.validateKey,
+                suite: secret.suite
+            });
+        }
         return config;
     };
 
@@ -157,9 +168,9 @@ const factory = (Crypto, CPNetflux, Netflux, Util,
         if (typeof(cb) !== 'function') {
             throw new Error('Cryptput expects a callback');
         }
-        opt = opt || {};
+        opt = opt || {};
 
-        var config = makeConfig(hash, opt);
+        var config = makeConfig(hash, Object.assign({}, opt, { noCache: true }));
         var Session = {
             cb: cb,
             accessKeys: opt.accessKeys,
